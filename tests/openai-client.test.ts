@@ -1,9 +1,12 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
   buildChatEndpoint,
+  buildModelExtraParams,
   buildModelsEndpoint,
+  completeChat,
   fetchModels,
   parseExtraBody,
+  resolveReasoningProtocol,
   streamChatCompletion,
 } from '../src/lib/llm/openai-client';
 import { LlmError } from '../src/lib/llm/types';
@@ -14,9 +17,12 @@ const baseProfile: ModelProfile = {
   name: 'Test',
   baseUrl: 'https://api.example.com/v1',
   apiKey: 'sk-test-123',
-  model: 'gpt-4o-mini',
+  model: 'gpt-5-mini',
   supportsVision: true,
-  temperature: 0.2,
+  contextWindow: 400000,
+  maxOutputTokens: 0,
+  reasoningEffort: 'default',
+  reasoningProtocol: 'auto',
   extraBodyJson: '',
 };
 
@@ -46,7 +52,85 @@ describe('openai-client helpers', () => {
     expect(() => parseExtraBody('{bad')).toThrow(LlmError);
   });
 
-  it('streams SSE deltas and merges extraBody', async () => {
+  it('resolves reasoning protocols and builds model extra params across providers', () => {
+    expect(resolveReasoningProtocol(baseProfile)).toBe('openai');
+    expect(
+      resolveReasoningProtocol({
+        ...baseProfile,
+        baseUrl: 'https://openrouter.ai/api/v1',
+      }),
+    ).toBe('openrouter');
+    expect(
+      resolveReasoningProtocol({
+        ...baseProfile,
+        baseUrl: 'https://api.siliconflow.cn/v1',
+      }),
+    ).toBe('thinking-toggle');
+    expect(
+      resolveReasoningProtocol({
+        ...baseProfile,
+        baseUrl: 'https://dashscope.aliyuncs.com/compatible-mode/v1',
+      }),
+    ).toBe('thinking-toggle');
+
+    expect(
+      buildModelExtraParams({
+        ...baseProfile,
+        reasoningEffort: 'off',
+        reasoningProtocol: 'openai',
+      }),
+    ).toEqual({ reasoning_effort: 'none' });
+
+    expect(
+      buildModelExtraParams({
+        ...baseProfile,
+        reasoningEffort: 'minimal',
+        reasoningProtocol: 'openai',
+        maxOutputTokens: 8192,
+      }),
+    ).toEqual({
+      reasoning_effort: 'minimal',
+      max_completion_tokens: 8192,
+    });
+
+    expect(
+      buildModelExtraParams({
+        ...baseProfile,
+        baseUrl: 'https://openrouter.ai/api/v1',
+        model: 'google/gemini-2.5-flash',
+        reasoningEffort: 'off',
+        maxOutputTokens: 16384,
+      }),
+    ).toEqual({
+      reasoning: { enabled: false },
+      max_tokens: 16384,
+    });
+
+    expect(
+      buildModelExtraParams({
+        ...baseProfile,
+        baseUrl: 'https://api.siliconflow.cn/v1',
+        model: 'Qwen/Qwen3-32B',
+        reasoningEffort: 'low',
+      }),
+    ).toEqual({
+      enable_thinking: true,
+      thinking_budget: 4096,
+    });
+
+    expect(
+      buildModelExtraParams({
+        ...baseProfile,
+        baseUrl: 'https://api.siliconflow.cn/v1',
+        model: 'Qwen/Qwen3-32B',
+        reasoningEffort: 'off',
+      }),
+    ).toEqual({
+      enable_thinking: false,
+    });
+  });
+
+  it('streams SSE deltas, omits temperature, and lets extraBody override auto params', async () => {
     const encoder = new TextEncoder();
     const sseBody = new ReadableStream<Uint8Array>({
       start(controller) {
@@ -70,7 +154,12 @@ describe('openai-client helpers', () => {
 
     const deltas: string[] = [];
     const result = await streamChatCompletion(
-      { ...baseProfile, extraBodyJson: '{"enable_thinking": false}' },
+      {
+        ...baseProfile,
+        reasoningEffort: 'minimal',
+        maxOutputTokens: 4096,
+        extraBodyJson: '{"reasoning_effort": "low"}',
+      },
       [{ role: 'user', content: 'Hello' }],
       { onDelta: (d) => deltas.push(d) },
     );
@@ -80,8 +169,32 @@ describe('openai-client helpers', () => {
 
     const reqInit = fetchMock.mock.calls[0]?.[1] as RequestInit;
     const sent = JSON.parse(String(reqInit.body));
-    expect(sent.enable_thinking).toBe(false);
+    expect(sent.temperature).toBeUndefined();
+    expect(sent.reasoning_effort).toBe('low');
+    expect(sent.max_completion_tokens).toBe(4096);
     expect(sent.stream).toBe(true);
+  });
+
+  it('omits temperature in completeChat as well', async () => {
+    const fetchMock = vi.fn().mockResolvedValue(
+      new Response(
+        JSON.stringify({ choices: [{ message: { content: 'OK' } }] }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } },
+      ),
+    );
+    vi.stubGlobal('fetch', fetchMock);
+
+    const reply = await completeChat(
+      { ...baseProfile, model: 'deepseek-chat', maxOutputTokens: 8192 },
+      [{ role: 'user', content: 'hi' }],
+    );
+    expect(reply).toBe('OK');
+
+    const reqInit = fetchMock.mock.calls[0]?.[1] as RequestInit;
+    const sent = JSON.parse(String(reqInit.body));
+    expect(sent.temperature).toBeUndefined();
+    expect(sent.max_tokens).toBe(8192);
+    expect(sent.stream).toBe(false);
   });
 
   it('classifies vision unsupported error cleanly', async () => {

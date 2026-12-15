@@ -23,6 +23,11 @@ import {
   buildImageTranslationMessages,
   buildSelectionMessages,
 } from '../src/lib/llm/prompts';
+import {
+  resolveEffectiveTemplateId,
+  type PageContext,
+  type TranslationTemplateId,
+} from '../src/lib/llm/templates';
 import { LlmError, type TextBatchItem } from '../src/lib/llm/types';
 import {
   STREAM_PORT_NAME,
@@ -68,6 +73,77 @@ async function withRetry<T>(
   }
 }
 
+function buildPromptFingerprint(
+  effectiveTemplateId: Exclude<TranslationTemplateId, 'auto'>,
+  customSystemPrompt: string,
+): string {
+  const custom = customSystemPrompt.trim();
+  return `${effectiveTemplateId}|${custom ? hashKey(custom) : ''}`;
+}
+
+async function runStreamingBatchAttempt(
+  profile: ModelProfile,
+  items: TextBatchItem[],
+  targetLang: string,
+  promptOptions: {
+    templateId: Exclude<TranslationTemplateId, 'auto'>;
+    pageContext?: PageContext;
+    customSystemPrompt?: string;
+  },
+  promptFingerprint: string,
+  requestId: string,
+  controller: AbortController,
+  safePost: (payload: PortServerMessage) => void,
+): Promise<number[]> {
+  const parser = new StreamingBatchParser(items.map((i) => i.index));
+  const messages = buildBatchTranslationMessages(items, targetLang, promptOptions);
+
+  await withRetry(async () => {
+    await streamChatCompletion(profile, messages, {
+      signal: controller.signal,
+      onDelta: (delta) => {
+        const events = parser.push(delta);
+        for (const ev of events) {
+          safePost({
+            type: 'DELTA',
+            requestId,
+            index: ev.index,
+            text: ev.text,
+            done: ev.done,
+          });
+        }
+      },
+    });
+  }, controller.signal);
+
+  const finished = parser.finish();
+  for (const ev of finished.events) {
+    safePost({
+      type: 'DELTA',
+      requestId,
+      index: ev.index,
+      text: ev.text,
+      done: ev.done,
+    });
+  }
+
+  const itemByIndex = new Map(items.map((i) => [i.index, i]));
+  for (const [idx, translated] of finished.results) {
+    const src = itemByIndex.get(idx);
+    if (src) {
+      await setCachedText(
+        src.text,
+        targetLang,
+        profile.model,
+        translated,
+        promptFingerprint,
+      );
+    }
+  }
+
+  return finished.missingIndices;
+}
+
 async function handleBatchStream(
   port: chrome.runtime.Port,
   msg: Extract<PortClientMessage, { type: 'TRANSLATE_BATCH' }>,
@@ -90,10 +166,28 @@ async function handleBatchStream(
     const settings = await getSettings();
     const profile = getActiveTextProfile(settings);
     const targetLang = msg.targetLanguage || settings.targetLanguage;
+    const effectiveTemplateId = resolveEffectiveTemplateId(
+      msg.templateId ?? settings.translationTemplate,
+      msg.pageContext,
+    );
+    const promptFingerprint = buildPromptFingerprint(
+      effectiveTemplateId,
+      settings.customSystemPrompt,
+    );
+    const promptOptions = {
+      templateId: effectiveTemplateId,
+      pageContext: msg.pageContext,
+      customSystemPrompt: settings.customSystemPrompt,
+    };
 
     const uncached: TextBatchItem[] = [];
     for (const item of msg.items) {
-      const cached = await getCachedText(item.text, targetLang, profile.model);
+      const cached = await getCachedText(
+        item.text,
+        targetLang,
+        profile.model,
+        promptFingerprint,
+      );
       if (cached) {
         safePost({
           type: 'DELTA',
@@ -113,63 +207,63 @@ async function handleBatchStream(
       return;
     }
 
-    const parser = new StreamingBatchParser(uncached.map((i) => i.index));
-    const messages = buildBatchTranslationMessages(
+    const itemByIndex = new Map(uncached.map((i) => [i.index, i]));
+    let missingIndices = await runStreamingBatchAttempt(
+      profile,
       uncached,
       targetLang,
-      settings.customSystemPrompt,
+      promptOptions,
+      promptFingerprint,
+      msg.requestId,
+      controller,
+      safePost,
     );
 
-    await withRetry(async () => {
-      await streamChatCompletion(profile, messages, {
-        signal: controller.signal,
-        onDelta: (delta) => {
-          const events = parser.push(delta);
-          for (const ev of events) {
-            safePost({
-              type: 'DELTA',
-              requestId: msg.requestId,
-              index: ev.index,
-              text: ev.text,
-              done: ev.done,
-            });
-          }
-        },
-      });
-    }, controller.signal);
+    // Retry missing items in smaller chunked batches once before single-item fallback
+    if (missingIndices.length > 1 && !controller.signal.aborted) {
+      const missingItems = missingIndices
+        .map((idx) => itemByIndex.get(idx))
+        .filter((item): item is TextBatchItem => Boolean(item));
+      const chunkSize = Math.min(25, Math.max(1, Math.ceil(missingItems.length / 2)));
+      const stillMissing: number[] = [];
 
-    const finished = parser.finish();
-    for (const ev of finished.events) {
-      safePost({
-        type: 'DELTA',
-        requestId: msg.requestId,
-        index: ev.index,
-        text: ev.text,
-        done: ev.done,
-      });
-    }
-
-    const itemByIndex = new Map(uncached.map((i) => [i.index, i]));
-    for (const [idx, translated] of finished.results) {
-      const src = itemByIndex.get(idx);
-      if (src) {
-        await setCachedText(src.text, targetLang, profile.model, translated);
+      for (let i = 0; i < missingItems.length; i += chunkSize) {
+        if (controller.signal.aborted) break;
+        const chunk = missingItems.slice(i, i + chunkSize);
+        const chunkMissing = await runStreamingBatchAttempt(
+          profile,
+          chunk,
+          targetLang,
+          promptOptions,
+          promptFingerprint,
+          msg.requestId,
+          controller,
+          safePost,
+        );
+        stillMissing.push(...chunkMissing);
       }
+      missingIndices = stillMissing;
     }
 
-    // Individual fallback for any segment omitted/corrupted by weaker models
-    for (const missingIdx of finished.missingIndices) {
+    // Individual fallback for any segment still omitted/corrupted
+    for (const missingIdx of missingIndices) {
       if (controller.signal.aborted) break;
       const src = itemByIndex.get(missingIdx);
       if (!src) continue;
       const singleText = await completeChat(
         profile,
-        buildSelectionMessages(src.text, targetLang, settings.customSystemPrompt),
+        buildSelectionMessages(src.text, targetLang, promptOptions),
         { signal: controller.signal },
       );
       const cleaned = stripThinkTags(singleText).trim();
       if (cleaned) {
-        await setCachedText(src.text, targetLang, profile.model, cleaned);
+        await setCachedText(
+          src.text,
+          targetLang,
+          profile.model,
+          cleaned,
+          promptFingerprint,
+        );
         safePost({
           type: 'DELTA',
           requestId: msg.requestId,
@@ -466,10 +560,19 @@ export default defineBackground(() => {
             sendResponse({ ok: false, error: '选中文本为空' });
             return;
           }
+          const effectiveTemplateId = resolveEffectiveTemplateId(
+            settings.translationTemplate,
+            req.pageContext,
+          );
+          const promptFingerprint = buildPromptFingerprint(
+            effectiveTemplateId,
+            settings.customSystemPrompt,
+          );
           const cached = await getCachedText(
             trimmed,
             settings.targetLanguage,
             profile.model,
+            promptFingerprint,
           );
           if (cached) {
             sendResponse({ ok: true, translated: cached, fromCache: true });
@@ -477,14 +580,20 @@ export default defineBackground(() => {
           }
           const rawReply = await completeChat(
             profile,
-            buildSelectionMessages(
-              trimmed,
-              settings.targetLanguage,
-              settings.customSystemPrompt,
-            ),
+            buildSelectionMessages(trimmed, settings.targetLanguage, {
+              templateId: effectiveTemplateId,
+              pageContext: req.pageContext,
+              customSystemPrompt: settings.customSystemPrompt,
+            }),
           );
           const translated = stripThinkTags(rawReply).trim();
-          await setCachedText(trimmed, settings.targetLanguage, profile.model, translated);
+          await setCachedText(
+            trimmed,
+            settings.targetLanguage,
+            profile.model,
+            translated,
+            promptFingerprint,
+          );
           sendResponse({ ok: true, translated });
         } catch (err) {
           sendResponse({

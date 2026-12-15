@@ -37,8 +37,9 @@ export function buildTextCacheKey(
   text: string,
   targetLang: string,
   modelId: string,
+  promptFingerprint = '',
 ): string {
-  return `t:${hashKey(`${targetLang}\u0000${modelId}\u0000${text}`)}`;
+  return `t:${hashKey(`${targetLang}\u0000${modelId}\u0000${promptFingerprint}\u0000${text}`)}`;
 }
 
 export function buildImageCacheKey(
@@ -165,8 +166,9 @@ export async function getCachedText(
   text: string,
   targetLang: string,
   modelId: string,
+  promptFingerprint = '',
 ): Promise<string | null> {
-  const key = buildTextCacheKey(text, targetLang, modelId);
+  const key = buildTextCacheKey(text, targetLang, modelId, promptFingerprint);
   const rec = await getRecord(key);
   return typeof rec?.value === 'string' ? rec.value : null;
 }
@@ -176,8 +178,9 @@ export async function setCachedText(
   targetLang: string,
   modelId: string,
   translated: string,
+  promptFingerprint = '',
 ): Promise<void> {
-  const key = buildTextCacheKey(text, targetLang, modelId);
+  const key = buildTextCacheKey(text, targetLang, modelId, promptFingerprint);
   await putRecord(key, 'text', translated);
 }
 

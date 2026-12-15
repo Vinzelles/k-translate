@@ -87,6 +87,7 @@ export default defineContentScript({
           displayMode: prog.displayMode,
           visibleImageCount: imageManager.getVisibleTranslatableImages().length,
           hostname,
+          effectiveTemplateId: pageController.getEffectiveTemplateId(),
         };
         sendResponse(state);
         return false;

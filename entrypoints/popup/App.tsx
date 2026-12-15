@@ -2,12 +2,15 @@ import React, { useEffect, useRef, useState } from 'react';
 import {
   AlertTriangle,
   Ban,
+  ChevronRight,
   Globe,
   Image as ImageIcon,
   Languages,
   Settings as SettingsIcon,
   Sparkles,
 } from 'lucide-react';
+import { TemplatePicker } from '../../src/components/TemplatePicker';
+import { getTranslationTemplate } from '../../src/lib/llm/templates';
 import type { TabCommand, TabTranslationState } from '../../src/lib/messaging';
 import {
   SUPPORTED_LANGUAGES,
@@ -28,6 +31,7 @@ export const App: React.FC = () => {
   const [tabState, setTabState] = useState<TabTranslationState | null>(null);
   const [tabUnavailable, setTabUnavailable] = useState(false);
   const [statusMessage, setStatusMessage] = useState<string | null>(null);
+  const [showTemplatePicker, setShowTemplatePicker] = useState(false);
 
   const loadState = async () => {
     const s = await getSettings();
@@ -157,8 +161,14 @@ export const App: React.FC = () => {
       ? Math.round((tabState.translated / tabState.total) * 100)
       : 0;
 
+  const currentTemplate = getTranslationTemplate(settings.translationTemplate);
+  const effectiveTemplate =
+    settings.translationTemplate === 'auto' && tabState?.effectiveTemplateId
+      ? getTranslationTemplate(tabState.effectiveTemplateId)
+      : null;
+
   return (
-    <div className="w-[360px] bg-slate-50 p-3.5 text-slate-800">
+    <div className="relative w-[360px] bg-slate-50 p-3.5 text-slate-800">
       {/* Header */}
       <div className="mb-3 flex items-center justify-between">
         <div className="flex items-center gap-2">
@@ -321,6 +331,23 @@ export const App: React.FC = () => {
             ))}
           </select>
         </div>
+
+        <div className="flex items-center justify-between gap-2">
+          <span className="shrink-0 text-slate-500">翻译模板</span>
+          <button
+            type="button"
+            data-kt-popup-template-btn="1"
+            onClick={() => setShowTemplatePicker(true)}
+            className="flex w-48 items-center justify-between gap-1 rounded-lg border border-slate-200 bg-slate-50 px-2 py-1 text-left text-xs text-slate-800 hover:border-indigo-300 hover:bg-indigo-50/40 focus:border-indigo-500 focus:outline-none"
+          >
+            <span className="truncate">
+              {effectiveTemplate
+                ? `智能适配 · ${effectiveTemplate.name}`
+                : currentTemplate.name}
+            </span>
+            <ChevronRight className="h-3.5 w-3.5 shrink-0 text-slate-400" />
+          </button>
+        </div>
       </div>
 
       {/* Image translation & domain actions */}
@@ -373,6 +400,21 @@ export const App: React.FC = () => {
       {statusMessage && (
         <div className="mt-2.5 rounded-lg bg-slate-800 px-2.5 py-1.5 text-center text-[11px] text-white">
           {statusMessage}
+        </div>
+      )}
+
+      {showTemplatePicker && (
+        <div className="absolute inset-0 z-20 flex flex-col bg-white p-3.5">
+          <TemplatePicker
+            title="选择翻译模板"
+            value={settings.translationTemplate}
+            resolvedAutoId={tabState?.effectiveTemplateId}
+            onSelect={(id) => {
+              updateAndSave({ ...settings, translationTemplate: id });
+              setShowTemplatePicker(false);
+            }}
+            onClose={() => setShowTemplatePicker(false)}
+          />
         </div>
       )}
     </div>

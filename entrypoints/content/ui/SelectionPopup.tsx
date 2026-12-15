@@ -36,6 +36,11 @@ export const SelectionPopup: React.FC<SelectionPopupProps> = ({
       const res = (await chrome.runtime.sendMessage({
         type: 'TRANSLATE_SELECTION',
         text,
+        pageContext: {
+          hostname: window.location.hostname,
+          pathname: window.location.pathname,
+          title: document.title,
+        },
       } satisfies RuntimeRequest)) as {
         ok: boolean;
         translated?: string;

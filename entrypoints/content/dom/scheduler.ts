@@ -1,14 +1,25 @@
 import {
+  resolveEffectiveTemplateId,
+  type PageContext,
+  type TranslationTemplateId,
+} from '../../../src/lib/llm/templates';
+import {
   STREAM_PORT_NAME,
   type PortClientMessage,
   type PortServerMessage,
 } from '../../../src/lib/messaging';
-import type { DisplayMode, Settings } from '../../../src/lib/storage';
+import {
+  computeEffectiveBatchLimits,
+  getActiveTextProfile,
+  type DisplayMode,
+  type Settings,
+} from '../../../src/lib/storage';
 import { extractTranslatableElements } from './extractor';
 import {
   applyDisplaySettings,
   createOrUpdateTranslationNode,
   removeAllTranslations,
+  removeTranslationNode,
 } from './renderer';
 
 export interface TranslationProgress {
@@ -28,6 +39,10 @@ interface TrackedItem {
 }
 
 type ProgressListener = (progress: TranslationProgress) => void;
+
+function normalizeForComparison(text: string): string {
+  return text.replace(/\s+/g, ' ').trim().toLowerCase();
+}
 
 export class PageTranslationController {
   private settings: Settings;
@@ -55,7 +70,37 @@ export class PageTranslationController {
     this.settings = initialSettings;
   }
 
+  getPageContext(): PageContext {
+    return {
+      hostname: window.location.hostname,
+      pathname: window.location.pathname,
+      title: document.title,
+    };
+  }
+
+  getEffectiveTemplateId(): Exclude<TranslationTemplateId, 'auto'> {
+    return resolveEffectiveTemplateId(
+      this.settings.translationTemplate,
+      this.getPageContext(),
+    );
+  }
+
   updateSettings(next: Settings): void {
+    const prev = this.settings;
+    const needsRetranslate =
+      this.active &&
+      (prev.targetLanguage !== next.targetLanguage ||
+        prev.translationTemplate !== next.translationTemplate ||
+        prev.customSystemPrompt !== next.customSystemPrompt ||
+        prev.textProfileId !== next.textProfileId);
+
+    if (needsRetranslate) {
+      this.stop();
+      this.settings = next;
+      this.start();
+      return;
+    }
+
     this.settings = next;
     if (this.active) {
       applyDisplaySettings(this.settings.displayMode, this.settings.translationStyle);
@@ -215,7 +260,7 @@ export class PageTranslationController {
           this.emitProgress();
         }
       },
-      { rootMargin: '400px 0px' },
+      { rootMargin: '1800px 0px' },
     );
 
     this.mutationObserver = new MutationObserver((mutations) => {
@@ -243,9 +288,26 @@ export class PageTranslationController {
     });
   }
 
+  private pruneDisconnected(): void {
+    for (const [el] of this.tracked) {
+      if (!el.isConnected) {
+        this.intersectionObserver?.unobserve(el);
+        this.tracked.delete(el);
+      }
+    }
+    this.pendingQueue = this.pendingQueue.filter((item) => item.element.isConnected);
+  }
+
   private scanRoot(root: ParentNode): void {
     if (!this.active || !root) return;
+    this.pruneDisconnected();
+
     const candidates = extractTranslatableElements(root, this.settings.targetLanguage);
+    const nearItems: Array<{ item: TrackedItem; top: number }> = [];
+    const belowItems: TrackedItem[] = [];
+    const aboveItems: TrackedItem[] = [];
+    const vh = window.innerHeight || 900;
+
     for (const { element, text } of candidates) {
       if (this.tracked.has(element)) continue;
       const item: TrackedItem = {
@@ -255,11 +317,45 @@ export class PageTranslationController {
       };
       this.tracked.set(element, item);
 
-      if (this.isNearViewport(element)) {
+      const rect = element.getBoundingClientRect();
+      if (
+        (rect.width > 0 || rect.height > 0) &&
+        rect.bottom >= -400 &&
+        rect.top <= vh + 400
+      ) {
+        nearItems.push({ item, top: rect.top });
+      } else if (rect.top > vh + 400) {
+        belowItems.push(item);
+      } else {
+        aboveItems.push(item);
+      }
+    }
+
+    nearItems.sort((a, b) => a.top - b.top);
+    const ordered: Array<{ item: TrackedItem; isNear: boolean }> = [
+      ...nearItems.map(({ item }) => ({ item, isNear: true })),
+      ...belowItems.map((item) => ({ item, isNear: false })),
+      ...aboveItems.map((item) => ({ item, isNear: false })),
+    ];
+
+    const limits = computeEffectiveBatchLimits(
+      this.settings,
+      getActiveTextProfile(this.settings),
+    );
+    let queuedChars = this.pendingQueue.reduce((acc, it) => acc + it.text.length, 0);
+    let queuedCount = this.pendingQueue.length;
+
+    for (const { item, isNear } of ordered) {
+      if (
+        isNear ||
+        (queuedChars < limits.maxChars && queuedCount < limits.maxItems)
+      ) {
         item.state = 'queued';
         this.pendingQueue.push(item);
+        queuedChars += item.text.length;
+        queuedCount++;
       } else {
-        this.intersectionObserver?.observe(element);
+        this.intersectionObserver?.observe(item.element);
       }
     }
 
@@ -269,23 +365,21 @@ export class PageTranslationController {
     this.emitProgress();
   }
 
-  private isNearViewport(el: HTMLElement): boolean {
-    const rect = el.getBoundingClientRect();
-    if (rect.width === 0 && rect.height === 0) return false;
-    const vh = window.innerHeight || 900;
-    return rect.bottom >= -400 && rect.top <= vh + 400;
-  }
-
   private scheduleFlush(): void {
     if (this.batchTimer) return;
     this.batchTimer = setTimeout(() => {
       this.batchTimer = null;
       this.flushQueue();
-    }, 60);
+    }, 120);
   }
 
   private flushQueue(): void {
     if (!this.active) return;
+    const limits = computeEffectiveBatchLimits(
+      this.settings,
+      getActiveTextProfile(this.settings),
+    );
+
     while (
       this.inFlightBatches < this.settings.concurrency &&
       this.pendingQueue.length > 0
@@ -298,8 +392,8 @@ export class PageTranslationController {
         const nextLen = next.text.length;
         if (
           batch.length > 0 &&
-          (batch.length >= this.settings.batchMaxItems ||
-            totalChars + nextLen > this.settings.batchMaxChars)
+          (batch.length >= limits.maxItems ||
+            totalChars + nextLen > limits.maxChars)
         ) {
           break;
         }
@@ -346,6 +440,8 @@ export class PageTranslationController {
       requestId,
       items: payloadItems,
       targetLanguage: this.settings.targetLanguage,
+      templateId: this.settings.translationTemplate,
+      pageContext: this.getPageContext(),
     });
     this.emitProgress();
   }
@@ -365,9 +461,18 @@ export class PageTranslationController {
       const item = entry.itemsByIndex.get(msg.index);
       if (!item) return;
       item.translatedText = msg.text;
+
       if (msg.done) {
         item.state = 'done';
+        if (
+          normalizeForComparison(msg.text) === normalizeForComparison(item.text)
+        ) {
+          removeTranslationNode(item.element);
+          this.emitProgress();
+          return;
+        }
       }
+
       createOrUpdateTranslationNode(item.element, {
         state: msg.done ? 'done' : 'streaming',
         text: msg.text,
@@ -382,11 +487,19 @@ export class PageTranslationController {
       for (const item of entry.itemsByIndex.values()) {
         if (item.state === 'streaming') {
           if (item.translatedText?.trim()) {
+            const finalText = item.translatedText.trim();
             item.state = 'done';
-            createOrUpdateTranslationNode(item.element, {
-              state: 'done',
-              text: item.translatedText.trim(),
-            });
+            if (
+              normalizeForComparison(finalText) ===
+              normalizeForComparison(item.text)
+            ) {
+              removeTranslationNode(item.element);
+            } else {
+              createOrUpdateTranslationNode(item.element, {
+                state: 'done',
+                text: finalText,
+              });
+            }
           } else {
             item.state = 'error';
             createOrUpdateTranslationNode(item.element, {

@@ -6,15 +6,24 @@ import {
   Languages,
   Loader2,
   Settings as SettingsIcon,
+  Sparkles,
 } from 'lucide-react';
+import { TemplatePicker } from '../../../src/components/TemplatePicker';
+import {
+  getTranslationTemplate,
+  type TranslationTemplateId,
+} from '../../../src/lib/llm/templates';
 import type { DisplayMode } from '../../../src/lib/storage';
 import type { TranslationProgress } from '../dom/scheduler';
 
 interface FloatingBallProps {
   progress: TranslationProgress;
   visible: boolean;
+  templateId: TranslationTemplateId;
+  effectiveTemplateId: Exclude<TranslationTemplateId, 'auto'>;
   onTogglePage: () => void;
   onChangeMode: (mode: DisplayMode) => void;
+  onChangeTemplate: (id: TranslationTemplateId) => void;
   onTranslateImages: () => void;
   onOpenOptions: () => void;
   onDisableSite: () => void;
@@ -23,14 +32,18 @@ interface FloatingBallProps {
 export const FloatingBall: React.FC<FloatingBallProps> = ({
   progress,
   visible,
+  templateId,
+  effectiveTemplateId,
   onTogglePage,
   onChangeMode,
+  onChangeTemplate,
   onTranslateImages,
   onOpenOptions,
   onDisableSite,
 }) => {
   const [topPct, setTopPct] = useState(58);
   const [expanded, setExpanded] = useState(false);
+  const [showTemplates, setShowTemplates] = useState(false);
   const dragMovedRef = useRef(false);
 
   if (!visible) return null;
@@ -60,16 +73,40 @@ export const FloatingBall: React.FC<FloatingBallProps> = ({
   };
 
   const isLoading = progress.active && progress.loading > 0;
+  const currentTpl = getTranslationTemplate(templateId);
+  const matchedTpl =
+    templateId === 'auto' ? getTranslationTemplate(effectiveTemplateId) : null;
 
   return (
     <div
       style={{ top: `${topPct}%` }}
       className="pointer-events-auto fixed right-0 z-[2147483642] -translate-y-1/2 font-sans"
       onMouseEnter={() => setExpanded(true)}
-      onMouseLeave={() => setExpanded(false)}
+      onMouseLeave={() => {
+        if (!showTemplates) setExpanded(false);
+      }}
     >
       <div className="flex items-center">
-        {expanded && (
+        {showTemplates && (
+          <div className="mr-2 w-64 rounded-xl border border-slate-200 bg-white/95 p-2.5 text-xs text-slate-700 shadow-2xl backdrop-blur">
+            <TemplatePicker
+              compact
+              title="翻译模板"
+              value={templateId}
+              resolvedAutoId={effectiveTemplateId}
+              onSelect={(id) => {
+                onChangeTemplate(id);
+                setShowTemplates(false);
+                setExpanded(false);
+              }}
+              onClose={() => {
+                setShowTemplates(false);
+                setExpanded(false);
+              }}
+            />
+          </div>
+        )}
+        {expanded && !showTemplates && (
           <div className="mr-2 flex flex-col gap-1 rounded-xl border border-slate-200 bg-white/95 p-1.5 text-xs text-slate-700 shadow-xl backdrop-blur">
             <button
               type="button"
@@ -95,6 +132,19 @@ export const FloatingBall: React.FC<FloatingBallProps> = ({
                 {progress.displayMode === 'bilingual'
                   ? '切换仅译文'
                   : '切换双语对照'}
+              </span>
+            </button>
+            <button
+              type="button"
+              onClick={() => setShowTemplates(true)}
+              className="flex items-center gap-2 whitespace-nowrap rounded-lg px-2.5 py-1.5 text-left hover:bg-indigo-50 hover:text-indigo-700"
+            >
+              <Sparkles className="h-3.5 w-3.5 text-indigo-500" />
+              <span>
+                模板：
+                {matchedTpl
+                  ? `智能(${matchedTpl.name})`
+                  : currentTpl.name}
               </span>
             </button>
             <button

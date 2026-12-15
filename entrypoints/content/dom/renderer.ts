@@ -19,12 +19,18 @@ kt-trans {
 kt-trans[data-kt-inline="1"] {
   display: inline;
   margin-top: 0;
-  margin-left: 0.45em;
+  margin-bottom: 0;
+  margin-left: 0.35em;
+  white-space: inherit;
 }
 
 kt-trans[data-kt-flex-break="1"] {
   flex-basis: 100%;
   width: 100%;
+}
+
+kt-trans[data-kt-grid-span="1"] {
+  grid-column: 1 / -1;
 }
 
 kt-trans[data-kt-state="loading"] {
@@ -66,22 +72,28 @@ kt-trans[data-kt-state="error"] {
   display: none !important;
 }
 
-:root[data-kt-mode="translated-only"] [data-kt-has-trans="1"] {
+:root[data-kt-mode="translated-only"] [data-kt-trans-ready="1"] {
   font-size: 0 !important;
   line-height: 0 !important;
 }
 
-:root[data-kt-mode="translated-only"] [data-kt-has-trans="1"] > :not(kt-trans) {
+:root[data-kt-mode="translated-only"] [data-kt-trans-ready="1"] > :not(kt-trans):not(svg):not(img) {
   display: none !important;
 }
 
-:root[data-kt-mode="translated-only"] [data-kt-has-trans="1"] > kt-trans {
+:root[data-kt-mode="translated-only"] [data-kt-trans-ready="1"] > kt-trans {
   margin-top: 0 !important;
+  margin-bottom: 0 !important;
+  margin-left: 0 !important;
   font-size: var(--kt-orig-font-size, 15px) !important;
   line-height: var(--kt-orig-line-height, 1.6) !important;
+  font-weight: var(--kt-orig-font-weight, 400) !important;
   opacity: 1 !important;
 }
 `;
+
+const BLOCK_WRAPPER_PARENT_RE =
+  /^(H[1-6]|P|LI|BLOCKQUOTE|FIGCAPTION|TD|TH|DT|DD|SUMMARY|CAPTION|LEGEND)$/;
 
 export function ensurePageStyles(): void {
   if (document.getElementById(STYLE_ELEMENT_ID)) return;
@@ -122,6 +134,10 @@ export function createOrUpdateTranslationNode(
         ? computed.lineHeight
         : '1.6',
     );
+    node.style.setProperty(
+      '--kt-orig-font-weight',
+      computed.fontWeight || '400',
+    );
 
     if (
       (computed.display === 'flex' || computed.display === 'inline-flex') &&
@@ -132,6 +148,21 @@ export function createOrUpdateTranslationNode(
       } else {
         node.dataset.ktFlexBreak = '1';
       }
+    } else if (
+      computed.display === 'grid' ||
+      computed.display === 'inline-grid'
+    ) {
+      node.dataset.ktGridSpan = '1';
+    } else if (
+      computed.whiteSpace === 'nowrap' ||
+      ((computed.display === 'inline' || computed.display === 'inline-block') &&
+        !(
+          target.tagName === 'A' &&
+          target.parentElement &&
+          BLOCK_WRAPPER_PARENT_RE.test(target.parentElement.tagName)
+        ))
+    ) {
+      node.dataset.ktInline = '1';
     }
 
     target.dataset.ktHasTrans = '1';
@@ -140,6 +171,15 @@ export function createOrUpdateTranslationNode(
 
   node.dataset.ktState = options.state;
   node.textContent = options.text;
+
+  if (
+    (options.state === 'streaming' || options.state === 'done') &&
+    options.text.trim().length > 0
+  ) {
+    target.dataset.ktTransReady = '1';
+  } else {
+    delete target.dataset.ktTransReady;
+  }
 
   if (options.state === 'error' && options.onRetry) {
     node.onclick = (e) => {
@@ -154,13 +194,23 @@ export function createOrUpdateTranslationNode(
   return node;
 }
 
+export function removeTranslationNode(target: HTMLElement): void {
+  const node = target.querySelector(':scope > kt-trans');
+  node?.remove();
+  delete target.dataset.ktHasTrans;
+  delete target.dataset.ktTransReady;
+}
+
 export function removeAllTranslations(): void {
   const nodes = document.querySelectorAll('kt-trans');
   nodes.forEach((n) => n.remove());
-  const hosts = document.querySelectorAll('[data-kt-has-trans]');
+  const hosts = document.querySelectorAll(
+    '[data-kt-has-trans], [data-kt-trans-ready]',
+  );
   hosts.forEach((el) => {
     if (el instanceof HTMLElement) {
       delete el.dataset.ktHasTrans;
+      delete el.dataset.ktTransReady;
     }
   });
   delete document.documentElement.dataset.ktMode;

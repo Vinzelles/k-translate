@@ -1,23 +1,69 @@
 import { getLanguageDisplayName } from '../storage';
+import {
+  getTranslationTemplate,
+  resolveEffectiveTemplateId,
+  type PageContext,
+  type TranslationTemplateId,
+} from './templates';
 import type { ChatMessage, TextBatchItem } from './types';
+
+export interface TranslationPromptOptions {
+  templateId?: TranslationTemplateId;
+  pageContext?: PageContext;
+  customSystemPrompt?: string;
+}
+
+function normalizePromptOptions(
+  options?: TranslationPromptOptions | string,
+): TranslationPromptOptions {
+  if (typeof options === 'string') {
+    return { customSystemPrompt: options };
+  }
+  return options ?? {};
+}
+
+function formatPageContextLine(pageContext?: PageContext): string {
+  const title = pageContext?.title?.trim();
+  const host = pageContext?.hostname?.trim();
+  if (title && host) {
+    return `Webpage context: ${title.slice(0, 120)} (${host})`;
+  }
+  if (host) {
+    return `Webpage context: ${host}`;
+  }
+  if (title) {
+    return `Webpage context: ${title.slice(0, 120)}`;
+  }
+  return '';
+}
 
 export function buildBatchTranslationMessages(
   items: TextBatchItem[],
   targetLangCode: string,
-  customSystemPrompt?: string,
+  options?: TranslationPromptOptions | string,
 ): ChatMessage[] {
+  const opts = normalizePromptOptions(options);
   const targetLang = getLanguageDisplayName(targetLangCode);
-  const extraInstruction = customSystemPrompt?.trim()
-    ? `\nAdditional user preference: ${customSystemPrompt.trim()}`
+  const effectiveId = resolveEffectiveTemplateId(
+    opts.templateId ?? 'general',
+    opts.pageContext,
+  );
+  const template = getTranslationTemplate(effectiveId);
+  const contextLine = formatPageContextLine(opts.pageContext);
+  const extraInstruction = opts.customSystemPrompt?.trim()
+    ? `Additional user preference: ${opts.customSystemPrompt.trim()}`
     : '';
 
   const system = [
-    `You are a professional website translator. Translate each numbered segment accurately and naturally into ${targetLang} (${targetLangCode}).`,
+    `You are a professional website translator (${template.enName}). Translate every numbered segment accurately and naturally into ${targetLang} (${targetLangCode}).`,
+    `Style & domain guidance: ${template.promptGuidance}`,
+    contextLine,
     'Strict output format rules:',
-    '1. Preserve each segment marker EXACTLY on its own line in the form <<<index>>> (for example <<<0>>>).',
-    '2. Output the translated text immediately following its <<<index>>> marker.',
-    '3. Keep code identifiers, URLs, product/brand names, and numbers intact when appropriate.',
-    '4. Do NOT output explanations, apologies, notes, or markdown code fences around the whole response.',
+    '1. Translate EVERY segment in order from the input without skipping, merging, or renumbering any index.',
+    '2. Preserve each segment marker EXACTLY on its own line in the form <<<index>>> (for example <<<0>>>).',
+    '3. Output the translated text immediately following its <<<index>>> marker.',
+    '4. Keep code identifiers, URLs, product/brand names, and numbers intact when appropriate.',
+    '5. Do NOT output explanations, apologies, notes, or markdown code fences around the whole response.',
     extraInstruction,
   ]
     .filter(Boolean)
@@ -34,14 +80,23 @@ export function buildBatchTranslationMessages(
 export function buildSelectionMessages(
   text: string,
   targetLangCode: string,
-  customSystemPrompt?: string,
+  options?: TranslationPromptOptions | string,
 ): ChatMessage[] {
+  const opts = normalizePromptOptions(options);
   const targetLang = getLanguageDisplayName(targetLangCode);
-  const extra = customSystemPrompt?.trim() ? `\n${customSystemPrompt.trim()}` : '';
+  const effectiveId = resolveEffectiveTemplateId(
+    opts.templateId ?? 'general',
+    opts.pageContext,
+  );
+  const template = getTranslationTemplate(effectiveId);
+  const extra = opts.customSystemPrompt?.trim()
+    ? `\nAdditional user preference: ${opts.customSystemPrompt.trim()}`
+    : '';
+
   return [
     {
       role: 'system',
-      content: `Translate the user's text cleanly and naturally into ${targetLang} (${targetLangCode}). Return ONLY the translation without extra commentary.${extra}`,
+      content: `Translate the user's text cleanly and naturally into ${targetLang} (${targetLangCode}) following the ${template.enName} profile: ${template.promptGuidance} Return ONLY the translation without extra commentary.${extra}`,
     },
     {
       role: 'user',

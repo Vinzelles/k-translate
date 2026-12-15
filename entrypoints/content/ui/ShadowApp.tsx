@@ -3,6 +3,7 @@ import {
   updateSettings,
   type DisplayMode,
   type Settings,
+  type TranslationTemplateId,
 } from '../../../src/lib/storage';
 import type { RuntimeRequest } from '../../../src/lib/messaging';
 import type {
@@ -60,6 +61,13 @@ export const ShadowApp: React.FC<ShadowAppProps> = ({
     void updateSettings((prev) => ({ ...prev, displayMode: mode }));
   };
 
+  const handleTemplateChange = (translationTemplate: TranslationTemplateId) => {
+    const next = { ...settings, translationTemplate };
+    setSettings(next);
+    pageController.updateSettings(next);
+    void updateSettings((prev) => ({ ...prev, translationTemplate }));
+  };
+
   const handleDisableSite = () => {
     const host = window.location.hostname.toLowerCase();
     if (!host) return;
@@ -78,8 +86,11 @@ export const ShadowApp: React.FC<ShadowAppProps> = ({
       <FloatingBall
         progress={progress}
         visible={settings.showFloatingBall}
+        templateId={settings.translationTemplate}
+        effectiveTemplateId={pageController.getEffectiveTemplateId()}
         onTogglePage={() => pageController.toggle()}
         onChangeMode={handleModeChange}
+        onChangeTemplate={handleTemplateChange}
         onTranslateImages={() => void imageManager.translateVisibleImages()}
         onOpenOptions={() =>
           void chrome.runtime.sendMessage({

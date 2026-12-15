@@ -1,3 +1,4 @@
+import type { PageContext, TranslationTemplateId } from './llm/templates';
 import type { ImageTranslateResult, TextBatchItem } from './llm/types';
 import type { DisplayMode, ModelProfile } from './storage';
 
@@ -9,6 +10,8 @@ export type PortClientMessage =
       requestId: string;
       items: TextBatchItem[];
       targetLanguage?: string;
+      templateId?: TranslationTemplateId;
+      pageContext?: PageContext;
     }
   | {
       type: 'ABORT';
@@ -38,7 +41,7 @@ export type PortServerMessage =
 export type RuntimeRequest =
   | { type: 'TEST_CONNECTION'; profile: ModelProfile }
   | { type: 'FETCH_MODELS'; profile: ModelProfile }
-  | { type: 'TRANSLATE_SELECTION'; text: string }
+  | { type: 'TRANSLATE_SELECTION'; text: string; pageContext?: PageContext }
   | {
       type: 'TRANSLATE_IMAGE';
       imageUrl?: string;
@@ -78,4 +81,5 @@ export interface TabTranslationState {
   displayMode: DisplayMode;
   visibleImageCount: number;
   hostname: string;
+  effectiveTemplateId?: Exclude<TranslationTemplateId, 'auto'>;
 }

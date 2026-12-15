@@ -1,5 +1,72 @@
-import { isLocalEndpoint, type ModelProfile } from '../storage';
+import {
+  isLocalEndpoint,
+  type ModelProfile,
+  type ReasoningProtocol,
+} from '../storage';
 import { LlmError, type ChatMessage } from './types';
+
+export function resolveReasoningProtocol(
+  profile: ModelProfile,
+): Exclude<ReasoningProtocol, 'auto'> {
+  if (profile.reasoningProtocol && profile.reasoningProtocol !== 'auto') {
+    return profile.reasoningProtocol;
+  }
+  const base = profile.baseUrl.toLowerCase();
+  if (base.includes('openrouter.ai')) {
+    return 'openrouter';
+  }
+  if (/dashscope\.aliyuncs\.com|siliconflow\.cn|bigmodel\.cn/i.test(base)) {
+    return 'thinking-toggle';
+  }
+  return 'openai';
+}
+
+const THINKING_BUDGET_MAP: Record<
+  'minimal' | 'low' | 'medium' | 'high',
+  number
+> = {
+  minimal: 1024,
+  low: 4096,
+  medium: 12288,
+  high: 24576,
+};
+
+export function buildModelExtraParams(
+  profile: ModelProfile,
+): Record<string, unknown> {
+  const params: Record<string, unknown> = {};
+  const effort = profile.reasoningEffort ?? 'default';
+
+  if (effort !== 'default') {
+    const protocol = resolveReasoningProtocol(profile);
+    if (protocol === 'openai') {
+      params.reasoning_effort = effort === 'off' ? 'none' : effort;
+    } else if (protocol === 'openrouter') {
+      params.reasoning =
+        effort === 'off' ? { enabled: false } : { effort };
+    } else if (protocol === 'thinking-toggle') {
+      if (effort === 'off') {
+        params.enable_thinking = false;
+      } else {
+        params.enable_thinking = true;
+        params.thinking_budget = THINKING_BUDGET_MAP[effort];
+      }
+    }
+  }
+
+  if (profile.maxOutputTokens > 0) {
+    const useCompletionTokens =
+      /api\.openai\.com/i.test(profile.baseUrl) ||
+      /^(o[134]|gpt-5)/i.test(profile.model.trim());
+    if (useCompletionTokens) {
+      params.max_completion_tokens = profile.maxOutputTokens;
+    } else {
+      params.max_tokens = profile.maxOutputTokens;
+    }
+  }
+
+  return params;
+}
 
 export function buildChatEndpoint(baseUrl: string): string {
   const trimmed = baseUrl.trim().replace(/\/+$/, '');
@@ -130,13 +197,14 @@ export async function streamChatCompletion(
 ): Promise<string> {
   validateProfile(profile);
   const endpoint = buildChatEndpoint(profile.baseUrl);
+  const modelParams = buildModelExtraParams(profile);
   const extraBody = parseExtraBody(profile.extraBodyJson);
 
   const payload = {
+    ...modelParams,
     ...extraBody,
     model: profile.model.trim(),
     messages,
-    temperature: profile.temperature,
     stream: true,
   };
 
@@ -271,13 +339,14 @@ export async function completeChat(
 ): Promise<string> {
   validateProfile(profile);
   const endpoint = buildChatEndpoint(profile.baseUrl);
+  const modelParams = buildModelExtraParams(profile);
   const extraBody = parseExtraBody(profile.extraBodyJson);
 
   const payload = {
+    ...modelParams,
     ...extraBody,
     model: profile.model.trim(),
     messages,
-    temperature: profile.temperature,
     stream: false,
   };
 

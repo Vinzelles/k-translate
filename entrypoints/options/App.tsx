@@ -15,11 +15,23 @@ import {
   Trash2,
   XCircle,
 } from 'lucide-react';
-import { buildChatEndpoint, parseExtraBody } from '../../src/lib/llm/openai-client';
+import { TemplatePicker } from '../../src/components/TemplatePicker';
+import {
+  buildChatEndpoint,
+  buildModelExtraParams,
+  parseExtraBody,
+} from '../../src/lib/llm/openai-client';
 import type { RuntimeRequest } from '../../src/lib/messaging';
 import {
+  CONTEXT_WINDOW_OPTIONS,
+  MAX_OUTPUT_TOKEN_OPTIONS,
   PROVIDER_PRESETS,
+  REASONING_EFFORT_OPTIONS,
+  REASONING_PROTOCOL_OPTIONS,
   SUPPORTED_LANGUAGES,
+  computeEffectiveBatchLimits,
+  formatContextWindowLabel,
+  getActiveTextProfile,
   getSettings,
   mergeSettings,
   saveSettings,
@@ -133,6 +145,42 @@ export const App: React.FC = () => {
     }
   }, [selectedProfile?.baseUrl]);
 
+  const matchingPreset = useMemo(() => {
+    if (!selectedProfile) return null;
+    const base = selectedProfile.baseUrl.trim().toLowerCase();
+    if (!base) return null;
+    try {
+      const host = new URL(base).hostname;
+      return (
+        PROVIDER_PRESETS.find((preset) => {
+          if (!preset.baseUrl) return false;
+          try {
+            return new URL(preset.baseUrl).hostname === host;
+          } catch {
+            return false;
+          }
+        }) ?? null
+      );
+    } catch {
+      return null;
+    }
+  }, [selectedProfile]);
+
+  const modelExtraPreview = useMemo(() => {
+    if (!selectedProfile) return '{}';
+    return JSON.stringify(buildModelExtraParams(selectedProfile));
+  }, [selectedProfile]);
+
+  const activeTextProfile = useMemo(
+    () => (settings ? getActiveTextProfile(settings) : null),
+    [settings],
+  );
+
+  const effectiveBatchLimits = useMemo(() => {
+    if (!settings || !activeTextProfile) return null;
+    return computeEffectiveBatchLimits(settings, activeTextProfile);
+  }, [settings, activeTextProfile]);
+
   if (!settings || !selectedProfile) {
     return (
       <div className="flex min-h-screen items-center justify-center text-sm text-slate-500">
@@ -160,7 +208,10 @@ export const App: React.FC = () => {
       apiKey: '',
       model: preset.defaultModel,
       supportsVision: preset.supportsVision,
-      temperature: 0.2,
+      contextWindow: preset.contextWindow,
+      maxOutputTokens: preset.maxOutputTokens,
+      reasoningEffort: preset.reasoningEffort,
+      reasoningProtocol: preset.reasoningProtocol,
       extraBodyJson: preset.extraBodyJson,
     };
     const next = {
@@ -374,63 +425,62 @@ export const App: React.FC = () => {
                 <div className="grid grid-cols-1 gap-5 md:grid-cols-12">
                   {/* Profile selector list */}
                   <div className="space-y-1.5 md:col-span-4">
-                    {settings.profiles.map((p) => (
-                      <button
-                        key={p.id}
-                        type="button"
-                        onClick={() => {
-                          setSelectedProfileId(p.id);
-                          setTestResult(null);
-                          setFetchedModels([]);
-                        }}
-                        className={`flex w-full flex-col rounded-xl border px-3 py-2.5 text-left transition ${
-                          p.id === selectedProfile.id
-                            ? 'border-indigo-500 bg-indigo-50/70'
-                            : 'border-slate-200 bg-white hover:bg-slate-50'
-                        }`}
-                      >
-                        <span className="truncate text-sm font-medium text-slate-900">
-                          {p.name}
-                        </span>
-                        <span className="truncate text-xs text-slate-500">
-                          {p.model || '未设置 Model ID'}
-                        </span>
-                      </button>
-                    ))}
+                    {settings.profiles.map((p) => {
+                      const effortLabel =
+                        REASONING_EFFORT_OPTIONS.find(
+                          (o) => o.value === p.reasoningEffort,
+                        )?.label ?? '默认';
+                      return (
+                        <button
+                          key={p.id}
+                          type="button"
+                          onClick={() => {
+                            setSelectedProfileId(p.id);
+                            setTestResult(null);
+                            setFetchedModels([]);
+                          }}
+                          className={`flex w-full flex-col rounded-xl border px-3 py-2.5 text-left transition ${
+                            p.id === selectedProfile.id
+                              ? 'border-indigo-500 bg-indigo-50/70'
+                              : 'border-slate-200 bg-white hover:bg-slate-50'
+                          }`}
+                        >
+                          <span className="truncate text-sm font-medium text-slate-900">
+                            {p.name}
+                          </span>
+                          <span className="truncate text-xs text-slate-500">
+                            {p.model || '未设置 Model ID'}
+                          </span>
+                          <div className="mt-1 flex flex-wrap items-center gap-1 text-[10px] text-slate-500">
+                            <span className="rounded bg-slate-100 px-1.5 py-0.5 font-medium text-slate-700">
+                              {formatContextWindowLabel(p.contextWindow)}
+                            </span>
+                            <span className="rounded bg-slate-100 px-1.5 py-0.5">
+                              思考: {effortLabel}
+                            </span>
+                            {p.supportsVision && (
+                              <span className="rounded bg-indigo-50 px-1.5 py-0.5 text-indigo-700">
+                                Vision
+                              </span>
+                            )}
+                          </div>
+                        </button>
+                      );
+                    })}
                   </div>
 
                   {/* Profile editor */}
                   <div className="space-y-4 md:col-span-8">
-                    <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
-                      <div>
-                        <label className="mb-1 block text-xs font-medium text-slate-600">
-                          配置名称
-                        </label>
-                        <input
-                          type="text"
-                          value={selectedProfile.name}
-                          onChange={(e) => updateProfile({ name: e.target.value })}
-                          className="w-full rounded-xl border border-slate-200 px-3 py-2 text-sm focus:border-indigo-500 focus:outline-none"
-                        />
-                      </div>
-                      <div>
-                        <label className="mb-1 block text-xs font-medium text-slate-600">
-                          Temperature ({selectedProfile.temperature})
-                        </label>
-                        <input
-                          type="range"
-                          min={0}
-                          max={1}
-                          step={0.1}
-                          value={selectedProfile.temperature}
-                          onChange={(e) =>
-                            updateProfile({
-                              temperature: Number.parseFloat(e.target.value),
-                            })
-                          }
-                          className="mt-2 w-full accent-indigo-600"
-                        />
-                      </div>
+                    <div>
+                      <label className="mb-1 block text-xs font-medium text-slate-600">
+                        配置名称
+                      </label>
+                      <input
+                        type="text"
+                        value={selectedProfile.name}
+                        onChange={(e) => updateProfile({ name: e.target.value })}
+                        className="w-full rounded-xl border border-slate-200 px-3 py-2 text-sm focus:border-indigo-500 focus:outline-none"
+                      />
                     </div>
 
                     <div>
@@ -499,11 +549,61 @@ export const App: React.FC = () => {
                       <input
                         type="text"
                         data-kt-input-model="1"
-                        placeholder="例如 gpt-4o-mini / deepseek-chat / qwen2.5-vl-72b"
+                        placeholder="例如 gpt-5-mini / gemini-2.5-flash / deepseek-chat / qwen3-32b"
                         value={selectedProfile.model}
                         onChange={(e) => updateProfile({ model: e.target.value })}
                         className="w-full rounded-xl border border-slate-200 px-3 py-2 text-sm focus:border-indigo-500 focus:outline-none"
                       />
+                      {(() => {
+                        const suggestions =
+                          matchingPreset && matchingPreset.recommendedModels.length > 0
+                            ? matchingPreset.recommendedModels
+                            : [
+                                { id: 'gpt-5-mini', contextWindow: 400000, supportsVision: true },
+                                { id: 'gemini-2.5-flash', contextWindow: 1048576, supportsVision: true },
+                                { id: 'deepseek-chat', contextWindow: 131072, supportsVision: false },
+                                { id: 'claude-sonnet-4', contextWindow: 200000, supportsVision: true },
+                              ];
+                        return (
+                          <div className="mt-2 flex flex-wrap items-center gap-1.5">
+                            <span className="text-[11px] text-slate-400">
+                              主流推荐：
+                            </span>
+                            {suggestions.map((item) => (
+                              <button
+                                key={item.id}
+                                type="button"
+                                onClick={() =>
+                                  updateProfile({
+                                    model: item.id,
+                                    ...(item.contextWindow
+                                      ? { contextWindow: item.contextWindow }
+                                      : {}),
+                                    ...(typeof item.supportsVision === 'boolean'
+                                      ? { supportsVision: item.supportsVision }
+                                      : {}),
+                                    ...(matchingPreset
+                                      ? {
+                                          reasoningProtocol:
+                                            matchingPreset.reasoningProtocol,
+                                          reasoningEffort:
+                                            matchingPreset.reasoningEffort,
+                                        }
+                                      : {}),
+                                  })
+                                }
+                                className={`rounded-lg border px-2 py-0.5 text-[11px] transition ${
+                                  selectedProfile.model === item.id
+                                    ? 'border-indigo-400 bg-indigo-50 font-medium text-indigo-700'
+                                    : 'border-slate-200 bg-slate-50 text-slate-600 hover:border-indigo-300 hover:text-indigo-700'
+                                }`}
+                              >
+                                {item.id}
+                              </button>
+                            ))}
+                          </div>
+                        );
+                      })()}
                       {fetchModelsError && (
                         <p className="mt-1 text-xs text-red-600">{fetchModelsError}</p>
                       )}
@@ -527,6 +627,138 @@ export const App: React.FC = () => {
                       )}
                     </div>
 
+                    <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                      <div>
+                        <label className="mb-1 block text-xs font-medium text-slate-600">
+                          上下文窗口 (Context Window)
+                        </label>
+                        <select
+                          data-kt-select-context="1"
+                          value={
+                            CONTEXT_WINDOW_OPTIONS.some(
+                              (o) => o.value === selectedProfile.contextWindow,
+                            )
+                              ? selectedProfile.contextWindow
+                              : 'custom'
+                          }
+                          onChange={(e) => {
+                            const val = Number.parseInt(e.target.value, 10);
+                            if (Number.isFinite(val)) {
+                              updateProfile({ contextWindow: val });
+                            }
+                          }}
+                          className="w-full rounded-xl border border-slate-200 bg-slate-50 px-3 py-2 text-sm focus:border-indigo-500 focus:outline-none"
+                        >
+                          {CONTEXT_WINDOW_OPTIONS.map((opt) => (
+                            <option key={opt.value} value={opt.value}>
+                              {opt.label}
+                            </option>
+                          ))}
+                          {!CONTEXT_WINDOW_OPTIONS.some(
+                            (o) => o.value === selectedProfile.contextWindow,
+                          ) && (
+                            <option value="custom">
+                              自定义 ({selectedProfile.contextWindow.toLocaleString()})
+                            </option>
+                          )}
+                        </select>
+                      </div>
+
+                      <div>
+                        <label className="mb-1 block text-xs font-medium text-slate-600">
+                          最大输出 Token (Max Output)
+                        </label>
+                        <select
+                          data-kt-select-max-output="1"
+                          value={selectedProfile.maxOutputTokens}
+                          onChange={(e) =>
+                            updateProfile({
+                              maxOutputTokens: Number.parseInt(e.target.value, 10) || 0,
+                            })
+                          }
+                          className="w-full rounded-xl border border-slate-200 bg-slate-50 px-3 py-2 text-sm focus:border-indigo-500 focus:outline-none"
+                        >
+                          {MAX_OUTPUT_TOKEN_OPTIONS.map((opt) => (
+                            <option key={opt.value} value={opt.value}>
+                              {opt.label}
+                            </option>
+                          ))}
+                        </select>
+                      </div>
+                    </div>
+
+                    <div>
+                      <div className="mb-1.5 flex items-center justify-between">
+                        <label className="text-xs font-medium text-slate-600">
+                          思考强度 (Reasoning Effort)
+                        </label>
+                        <span className="text-[11px] text-slate-400">
+                          网页翻译推荐「关闭」或「极低」
+                        </span>
+                      </div>
+                      <div className="grid grid-cols-3 gap-1.5 sm:grid-cols-6">
+                        {REASONING_EFFORT_OPTIONS.map((opt) => (
+                          <button
+                            key={opt.value}
+                            type="button"
+                            data-kt-effort-btn={opt.value}
+                            title={opt.hint}
+                            onClick={() => updateProfile({ reasoningEffort: opt.value })}
+                            className={`rounded-xl border px-2.5 py-1.5 text-xs font-medium transition ${
+                              selectedProfile.reasoningEffort === opt.value
+                                ? 'border-indigo-500 bg-indigo-50 text-indigo-700'
+                                : 'border-slate-200 bg-white text-slate-600 hover:bg-slate-50'
+                            }`}
+                          >
+                            {opt.label}
+                          </button>
+                        ))}
+                      </div>
+                      <p className="mt-1 text-[11px] text-slate-500">
+                        {
+                          REASONING_EFFORT_OPTIONS.find(
+                            (o) => o.value === selectedProfile.reasoningEffort,
+                          )?.hint
+                        }
+                      </p>
+
+                      {selectedProfile.reasoningEffort !== 'default' && (
+                        <div className="mt-2.5 rounded-xl border border-slate-200 bg-slate-50/70 p-3">
+                          <div className="grid grid-cols-1 items-center gap-2 sm:grid-cols-2">
+                            <div>
+                              <label className="mb-1 block text-[11px] font-medium text-slate-600">
+                                思考参数协议格式
+                              </label>
+                              <select
+                                value={selectedProfile.reasoningProtocol}
+                                onChange={(e) =>
+                                  updateProfile({
+                                    reasoningProtocol: e.target
+                                      .value as ModelProfile['reasoningProtocol'],
+                                  })
+                                }
+                                className="w-full rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-xs focus:border-indigo-500 focus:outline-none"
+                              >
+                                {REASONING_PROTOCOL_OPTIONS.map((opt) => (
+                                  <option key={opt.value} value={opt.value}>
+                                    {opt.label}
+                                  </option>
+                                ))}
+                              </select>
+                            </div>
+                            <div>
+                              <div className="mb-1 text-[11px] font-medium text-slate-600">
+                                实际附加参数预览
+                              </div>
+                              <code className="block truncate rounded-lg bg-slate-900 px-2.5 py-1.5 font-mono text-[11px] text-emerald-300">
+                                {modelExtraPreview}
+                              </code>
+                            </div>
+                          </div>
+                        </div>
+                      )}
+                    </div>
+
                     <label className="flex items-center gap-2 text-sm text-slate-700">
                       <input
                         type="checkbox"
@@ -542,23 +774,12 @@ export const App: React.FC = () => {
                     <div>
                       <div className="mb-1 flex items-center justify-between">
                         <label className="text-xs font-medium text-slate-600">
-                          额外请求体 JSON（可选，如关闭推理思考）
+                          额外请求体 JSON（可选，会覆盖上方自动生成的参数）
                         </label>
-                        <button
-                          type="button"
-                          onClick={() =>
-                            updateProfile({
-                              extraBodyJson: '{"enable_thinking": false}',
-                            })
-                          }
-                          className="text-[11px] text-indigo-600 hover:underline"
-                        >
-                          填入关闭思考示例
-                        </button>
                       </div>
                       <textarea
                         rows={2}
-                        placeholder='例如 {"enable_thinking": false}'
+                        placeholder='例如 {"top_p": 0.9}'
                         value={selectedProfile.extraBodyJson}
                         onChange={(e) =>
                           updateProfile({ extraBodyJson: e.target.value })
@@ -652,12 +873,12 @@ export const App: React.FC = () => {
 
                 <div>
                   <label className="mb-1 block text-xs font-medium text-slate-600">
-                    并发请求数 ({settings.concurrency})
+                    并发请求数 ({settings.concurrency} · 大上下文流式建议 1–2)
                   </label>
                   <input
                     type="range"
                     min={1}
-                    max={8}
+                    max={6}
                     value={settings.concurrency}
                     onChange={(e) =>
                       void persist({
@@ -670,38 +891,75 @@ export const App: React.FC = () => {
                 </div>
 
                 <div>
-                  <label className="mb-1 block text-xs font-medium text-slate-600">
-                    单批合批最大字符数
-                  </label>
+                  <div className="mb-1 flex items-center justify-between">
+                    <label className="text-xs font-medium text-slate-600">
+                      单批合批最大字符数
+                    </label>
+                    <div className="flex gap-1">
+                      {[
+                        [6000, '6K'],
+                        [12000, '12K'],
+                        [24000, '24K'],
+                        [48000, '48K'],
+                      ].map(([chars, label]) => (
+                        <button
+                          key={chars}
+                          type="button"
+                          onClick={() =>
+                            void persist({
+                              ...settings,
+                              batchMaxChars: Number(chars),
+                            })
+                          }
+                          className={`rounded-md border px-1.5 py-0.5 text-[10px] font-medium ${
+                            settings.batchMaxChars === chars
+                              ? 'border-indigo-500 bg-indigo-50 text-indigo-700'
+                              : 'border-slate-200 text-slate-500 hover:bg-slate-50'
+                          }`}
+                        >
+                          {label}
+                        </button>
+                      ))}
+                    </div>
+                  </div>
                   <input
                     type="number"
-                    min={300}
-                    max={6000}
-                    step={100}
+                    min={1000}
+                    max={100000}
+                    step={1000}
                     value={settings.batchMaxChars}
                     onChange={(e) =>
                       void persist({
                         ...settings,
-                        batchMaxChars: Number.parseInt(e.target.value, 10) || 1400,
+                        batchMaxChars: Number.parseInt(e.target.value, 10) || 12000,
                       })
                     }
                     className="w-full rounded-xl border border-slate-200 px-3 py-2 text-sm"
                   />
+                  {activeTextProfile && effectiveBatchLimits && (
+                    <p className="mt-1 text-[11px] text-slate-500">
+                      当前模型上下文{' '}
+                      {formatContextWindowLabel(activeTextProfile.contextWindow)}
+                      ，实际生效单批上限约{' '}
+                      {effectiveBatchLimits.maxChars.toLocaleString()} 字符
+                    </p>
+                  )}
                 </div>
 
                 <div>
                   <label className="mb-1 block text-xs font-medium text-slate-600">
-                    单批合批最大段落数
+                    单批合批最大段落数 (5–500)
                   </label>
                   <input
                     type="number"
-                    min={1}
-                    max={30}
+                    min={5}
+                    max={500}
+                    step={5}
                     value={settings.batchMaxItems}
                     onChange={(e) =>
                       void persist({
                         ...settings,
-                        batchMaxItems: Number.parseInt(e.target.value, 10) || 10,
+                        batchMaxItems: Number.parseInt(e.target.value, 10) || 80,
                       })
                     }
                     className="w-full rounded-xl border border-slate-200 px-3 py-2 text-sm"
@@ -758,6 +1016,16 @@ export const App: React.FC = () => {
                     配合精简准确的提示词，大语言模型可以清晰自然地翻译网页内容和图片文字。
                   </p>
                 </div>
+              </div>
+
+              <div className="rounded-xl border border-slate-200 bg-slate-50/50 p-3.5">
+                <TemplatePicker
+                  title="默认翻译模板"
+                  value={settings.translationTemplate}
+                  onSelect={(id) =>
+                    void persist({ ...settings, translationTemplate: id })
+                  }
+                />
               </div>
 
               <div>
