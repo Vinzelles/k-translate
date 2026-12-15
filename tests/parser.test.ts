@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import {
   computeImageContentRect,
+  computeViewportCropGeometry,
   fitFontSize,
   isVerticalTextBox,
 } from '../entrypoints/content/image/color-sampler';
@@ -302,5 +303,56 @@ describe('image geometry & typography helpers', () => {
     const estimatedLines = Math.ceil(14 / effectivePerLine);
     expect(estimatedLines).toBeGreaterThanOrEqual(3);
     expect(estimatedLines * cardTitleSize * 1.24).toBeLessThanOrEqual(usableH);
+  });
+
+  it('computes DPR-aware viewport crop geometry and preserves partially scrolled bbox alignment', () => {
+    // Fully visible lightbox at DPR = 1.5 (1200x800 viewport -> 1800x1200 screenshot)
+    const full = computeViewportCropGeometry(
+      { left: 200, top: 100, width: 600, height: 400 },
+      { left: 0, top: 0, width: 600, height: 400 },
+      { width: 1200, height: 800 },
+      { width: 1800, height: 1200 },
+      1280,
+    );
+    expect(full).toEqual({
+      sx: 300,
+      sy: 150,
+      sw: 900,
+      sh: 600,
+      dx: 0,
+      dy: 0,
+      dw: 900,
+      dh: 600,
+      canvasWidth: 900,
+      canvasHeight: 600,
+    });
+
+    // Partially scrolled off top (top 25% outside viewport): dy preserves 0..1000 alignment
+    const partial = computeViewportCropGeometry(
+      { left: 100, top: -50, width: 400, height: 200 },
+      { left: 0, top: 0, width: 400, height: 200 },
+      { width: 1000, height: 800 },
+      { width: 1000, height: 800 },
+      1280,
+    );
+    expect(partial).not.toBeNull();
+    expect(partial?.sx).toBe(100);
+    expect(partial?.sy).toBe(0);
+    expect(partial?.sw).toBe(400);
+    expect(partial?.sh).toBe(150);
+    expect(partial?.canvasWidth).toBe(400);
+    expect(partial?.canvasHeight).toBe(200);
+    expect(partial?.dy).toBeCloseTo(50, 4);
+    expect(partial?.dh).toBeCloseTo(150, 4);
+
+    // Completely off-screen image returns null
+    const offscreen = computeViewportCropGeometry(
+      { left: 100, top: 900, width: 400, height: 200 },
+      { left: 0, top: 0, width: 400, height: 200 },
+      { width: 1000, height: 800 },
+      { width: 1000, height: 800 },
+      1280,
+    );
+    expect(offscreen).toBeNull();
   });
 });

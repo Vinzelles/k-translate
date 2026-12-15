@@ -1,7 +1,16 @@
 import type { ImageTranslateResult } from '../../../src/lib/llm/types';
-import type { ImageTranslateResponse, RuntimeRequest } from '../../../src/lib/messaging';
+import type {
+  CaptureVisibleTabResponse,
+  ImageTranslateResponse,
+  RuntimeRequest,
+} from '../../../src/lib/messaging';
 import type { ImageRenderMode, Settings } from '../../../src/lib/storage';
-import { sampleBoxStyles, type SampledBoxStyle } from './color-sampler';
+import {
+  computeImageContentRect,
+  computeViewportCropGeometry,
+  sampleBoxStyles,
+  type SampledBoxStyle,
+} from './color-sampler';
 
 export type ImageViewMode = 'overlay' | 'card' | 'original';
 
@@ -27,6 +36,7 @@ export class ImageTranslationManager {
   private seq = 0;
   private listeners = new Set<StateListener>();
   private hoverTimer: ReturnType<typeof setTimeout> | null = null;
+  private pendingTabCapture: Promise<string> | null = null;
 
   constructor(initialSettings: Settings) {
     this.settings = initialSettings;
@@ -71,22 +81,9 @@ export class ImageTranslationManager {
         if (this.hoverTimer) return;
         this.hoverTimer = setTimeout(() => {
           this.hoverTimer = null;
-          const target = e.target;
-          let img: HTMLImageElement | null = null;
-          if (target instanceof HTMLImageElement) {
-            img = target;
-          } else {
-            // Check elements under cursor in case transparent link overlays the image
-            const under = document.elementsFromPoint(e.clientX, e.clientY);
-            for (const el of under) {
-              if (el instanceof HTMLImageElement) {
-                img = el;
-                break;
-              }
-            }
-          }
+          const img = this.findEligibleImageAtPoint(e.target, e.clientX, e.clientY);
 
-          if (img && this.isEligibleImage(img)) {
+          if (img) {
             if (this.hoveredElement !== img) {
               this.hoveredElement = img;
               this.getOrCreateState(img);
@@ -104,18 +101,32 @@ export class ImageTranslationManager {
     document.addEventListener(
       'contextmenu',
       (e) => {
-        if (e.target instanceof HTMLImageElement) {
-          this.lastContextElement = e.target;
-        } else {
-          const under = document.elementsFromPoint(e.clientX, e.clientY);
-          const found = under.find((el) => el instanceof HTMLImageElement) as
-            | HTMLImageElement
-            | undefined;
-          this.lastContextElement = found ?? null;
-        }
+        this.lastContextElement = this.findEligibleImageAtPoint(
+          e.target,
+          e.clientX,
+          e.clientY,
+        );
       },
       true,
     );
+  }
+
+  private findEligibleImageAtPoint(
+    target: EventTarget | null,
+    clientX: number,
+    clientY: number,
+  ): HTMLImageElement | null {
+    if (target instanceof HTMLImageElement && this.isEligibleImage(target)) {
+      return target;
+    }
+    // Check elements under cursor in case transparent link/placeholder overlays the image
+    const under = document.elementsFromPoint(clientX, clientY);
+    for (const el of under) {
+      if (el instanceof HTMLImageElement && this.isEligibleImage(el)) {
+        return el;
+      }
+    }
+    return null;
   }
 
   private isPointerNearElement(el: HTMLElement, x: number, y: number): boolean {
@@ -127,6 +138,9 @@ export class ImageTranslationManager {
     if (!img.isConnected) return false;
     const src = img.currentSrc || img.src;
     if (!src) return false;
+    if (!img.complete || img.naturalWidth <= 0 || img.naturalHeight <= 0) {
+      return false;
+    }
     const rect = img.getBoundingClientRect();
     if (
       rect.width < this.settings.imageMinWidth ||
@@ -136,6 +150,8 @@ export class ImageTranslationManager {
     }
     const style = getComputedStyle(img);
     if (style.display === 'none' || style.visibility === 'hidden') return false;
+    const opacity = parseFloat(style.opacity || '1');
+    if (Number.isFinite(opacity) && opacity <= 0.05) return false;
     return true;
   }
 
@@ -254,25 +270,60 @@ export class ImageTranslationManager {
     const imageUrl = img.currentSrc || img.src;
 
     try {
-      let response = (await chrome.runtime.sendMessage({
-        type: 'TRANSLATE_IMAGE',
-        imageUrl,
-        bypassCache,
-      } satisfies RuntimeRequest)) as ImageTranslateResponse;
+      let response: ImageTranslateResponse;
 
-      if (response.ok && response.needsContentRasterize) {
-        const rasterized = await this.rasterizeElementOnCanvas(
-          img,
-          response.rawDataUrl,
-        );
+      // Tier 1: Read pixels directly from already-rendered DOM image (same-origin / CORS / blob / data)
+      const directCapture = this.tryCaptureFromRenderedElement(img);
+      if (directCapture) {
         response = (await chrome.runtime.sendMessage({
           type: 'TRANSLATE_IMAGE',
           imageUrl,
-          inlineDataUrl: rasterized.dataUrl,
-          width: rasterized.width,
-          height: rasterized.height,
+          inlineDataUrl: directCapture.dataUrl,
+          width: directCapture.width,
+          height: directCapture.height,
           bypassCache,
         } satisfies RuntimeRequest)) as ImageTranslateResponse;
+      } else {
+        // Tier 2: Background fetch (using cache + credentials)
+        response = (await chrome.runtime.sendMessage({
+          type: 'TRANSLATE_IMAGE',
+          imageUrl,
+          bypassCache,
+        } satisfies RuntimeRequest)) as ImageTranslateResponse;
+
+        if (response.ok && response.needsContentRasterize) {
+          const rasterized = await this.rasterizeElementOnCanvas(
+            img,
+            response.rawDataUrl,
+          );
+          response = (await chrome.runtime.sendMessage({
+            type: 'TRANSLATE_IMAGE',
+            imageUrl,
+            inlineDataUrl: rasterized.dataUrl,
+            width: rasterized.width,
+            height: rasterized.height,
+            bypassCache,
+          } satisfies RuntimeRequest)) as ImageTranslateResponse;
+        }
+
+        // Tier 3: Viewport screenshot crop fallback when remote fetch fails (anti-hotlink / 404 / expired URL)
+        if (!response.ok && response.fetchFailed) {
+          try {
+            const tabCapture = await this.captureVisibleRegionForImg(img);
+            if (tabCapture) {
+              response = (await chrome.runtime.sendMessage({
+                type: 'TRANSLATE_IMAGE',
+                imageUrl,
+                inlineDataUrl: tabCapture.dataUrl,
+                width: tabCapture.width,
+                height: tabCapture.height,
+                bypassCache,
+              } satisfies RuntimeRequest)) as ImageTranslateResponse;
+            }
+          } catch {
+            // Preserve original fetch error below if viewport capture also fails
+          }
+        }
       }
 
       if (!response.ok || !response.result) {
@@ -312,6 +363,129 @@ export class ImageTranslationManager {
     state.status = 'idle';
     state.error = undefined;
     this.emit();
+  }
+
+  private tryCaptureFromRenderedElement(
+    img: HTMLImageElement,
+  ): { dataUrl: string; width: number; height: number } | null {
+    if (!img.complete || img.naturalWidth <= 0 || img.naturalHeight <= 0) {
+      return null;
+    }
+    try {
+      const natW = img.naturalWidth;
+      const natH = img.naturalHeight;
+      const scale = Math.min(
+        1,
+        this.settings.imageMaxDimension / Math.max(natW, natH, 1),
+      );
+      const w = Math.max(1, Math.round(natW * scale));
+      const h = Math.max(1, Math.round(natH * scale));
+      const canvas = document.createElement('canvas');
+      canvas.width = w;
+      canvas.height = h;
+      const ctx = canvas.getContext('2d');
+      if (!ctx) return null;
+      ctx.fillStyle = '#ffffff';
+      ctx.fillRect(0, 0, w, h);
+      ctx.drawImage(img, 0, 0, w, h);
+      return {
+        dataUrl: canvas.toDataURL('image/jpeg', 0.88),
+        width: w,
+        height: h,
+      };
+    } catch {
+      // Cross-origin tainted canvas falls back to background fetch / tab capture
+      return null;
+    }
+  }
+
+  private async captureTabScreenshotClean(): Promise<string> {
+    if (this.pendingTabCapture) {
+      return this.pendingTabCapture;
+    }
+    const run = async (): Promise<string> => {
+      const uiHost = document.querySelector('k-translate-ui') as HTMLElement | null;
+      const prevVisibility = uiHost?.style.visibility ?? '';
+      if (uiHost) {
+        uiHost.style.visibility = 'hidden';
+      }
+      try {
+        await new Promise<void>((resolve) =>
+          requestAnimationFrame(() => requestAnimationFrame(() => resolve())),
+        );
+        const res = (await chrome.runtime.sendMessage({
+          type: 'CAPTURE_VISIBLE_TAB',
+        } satisfies RuntimeRequest)) as CaptureVisibleTabResponse;
+        if (!res.ok || !res.dataUrl) {
+          throw new Error(res.error || '截屏捕获失败');
+        }
+        return res.dataUrl;
+      } finally {
+        if (uiHost) {
+          uiHost.style.visibility = prevVisibility;
+        }
+        this.pendingTabCapture = null;
+      }
+    };
+    this.pendingTabCapture = run();
+    return this.pendingTabCapture;
+  }
+
+  private async captureVisibleRegionForImg(
+    img: HTMLImageElement,
+  ): Promise<{ dataUrl: string; width: number; height: number } | null> {
+    const screenshotDataUrl = await this.captureTabScreenshotClean();
+    const capImg = await new Promise<HTMLImageElement>((resolve, reject) => {
+      const tmp = new Image();
+      tmp.onload = () => resolve(tmp);
+      tmp.onerror = () => reject(new Error('无法解码页面截图'));
+      tmp.src = screenshotDataUrl;
+    });
+
+    const r = img.getBoundingClientRect();
+    const style = getComputedStyle(img);
+    const contentRect = computeImageContentRect(
+      { width: r.width, height: r.height },
+      img.naturalWidth,
+      img.naturalHeight,
+      style.objectFit,
+      style.objectPosition,
+    );
+    const geom = computeViewportCropGeometry(
+      { left: r.left, top: r.top, width: r.width, height: r.height },
+      contentRect,
+      {
+        width: window.innerWidth || 1200,
+        height: window.innerHeight || 900,
+      },
+      { width: capImg.naturalWidth, height: capImg.naturalHeight },
+      this.settings.imageMaxDimension,
+    );
+    if (!geom) return null;
+
+    const canvas = document.createElement('canvas');
+    canvas.width = geom.canvasWidth;
+    canvas.height = geom.canvasHeight;
+    const ctx = canvas.getContext('2d');
+    if (!ctx) return null;
+    ctx.fillStyle = '#ffffff';
+    ctx.fillRect(0, 0, geom.canvasWidth, geom.canvasHeight);
+    ctx.drawImage(
+      capImg,
+      geom.sx,
+      geom.sy,
+      geom.sw,
+      geom.sh,
+      geom.dx,
+      geom.dy,
+      geom.dw,
+      geom.dh,
+    );
+    return {
+      dataUrl: canvas.toDataURL('image/jpeg', 0.88),
+      width: geom.canvasWidth,
+      height: geom.canvasHeight,
+    };
   }
 
   dispose(): void {

@@ -354,3 +354,96 @@ export async function exportTranslatedImagePng(
 
   return canvas.toDataURL('image/png');
 }
+
+export interface ViewportCropGeometry {
+  sx: number;
+  sy: number;
+  sw: number;
+  sh: number;
+  dx: number;
+  dy: number;
+  dw: number;
+  dh: number;
+  canvasWidth: number;
+  canvasHeight: number;
+}
+
+/**
+ * Computes exact screenshot source crop and normalized full-image canvas placement
+ * so partially scrolled images preserve 0..1000 overlay bbox alignment.
+ */
+export function computeViewportCropGeometry(
+  imgRect: { left: number; top: number; width: number; height: number },
+  contentRect: ContentRect,
+  viewport: { width: number; height: number },
+  screenshotSize: { width: number; height: number },
+  maxDimension: number,
+): ViewportCropGeometry | null {
+  const cLeft = imgRect.left + contentRect.left;
+  const cTop = imgRect.top + contentRect.top;
+  const cWidth = contentRect.width;
+  const cHeight = contentRect.height;
+
+  if (
+    cWidth <= 0 ||
+    cHeight <= 0 ||
+    viewport.width <= 0 ||
+    viewport.height <= 0 ||
+    screenshotSize.width <= 0 ||
+    screenshotSize.height <= 0
+  ) {
+    return null;
+  }
+
+  const visLeft = Math.max(0, cLeft);
+  const visTop = Math.max(0, cTop);
+  const visRight = Math.min(viewport.width, cLeft + cWidth);
+  const visBottom = Math.min(viewport.height, cTop + cHeight);
+  const visW = visRight - visLeft;
+  const visH = visBottom - visTop;
+
+  if (visW < 12 || visH < 12) {
+    return null;
+  }
+
+  const scaleX = screenshotSize.width / viewport.width;
+  const scaleY = screenshotSize.height / viewport.height;
+
+  const sx = Math.max(0, Math.round(visLeft * scaleX));
+  const sy = Math.max(0, Math.round(visTop * scaleY));
+  const sRight = Math.min(screenshotSize.width, Math.round(visRight * scaleX));
+  const sBottom = Math.min(screenshotSize.height, Math.round(visBottom * scaleY));
+  const sw = sRight - sx;
+  const sh = sBottom - sy;
+
+  if (sw <= 0 || sh <= 0) {
+    return null;
+  }
+
+  const fullSrcW = cWidth * scaleX;
+  const fullSrcH = cHeight * scaleY;
+  const outScale = Math.min(
+    1,
+    Math.max(12, maxDimension) / Math.max(fullSrcW, fullSrcH, 1),
+  );
+  const canvasWidth = Math.max(1, Math.round(fullSrcW * outScale));
+  const canvasHeight = Math.max(1, Math.round(fullSrcH * outScale));
+
+  const dx = ((visLeft - cLeft) / cWidth) * canvasWidth;
+  const dy = ((visTop - cTop) / cHeight) * canvasHeight;
+  const dw = (visW / cWidth) * canvasWidth;
+  const dh = (visH / cHeight) * canvasHeight;
+
+  return {
+    sx,
+    sy,
+    sw,
+    sh,
+    dx,
+    dy,
+    dw,
+    dh,
+    canvasWidth,
+    canvasHeight,
+  };
+}

@@ -31,6 +31,7 @@ import {
 import { LlmError, type TextBatchItem } from '../src/lib/llm/types';
 import {
   STREAM_PORT_NAME,
+  type CaptureVisibleTabResponse,
   type ImageTranslateResponse,
   type PortClientMessage,
   type PortServerMessage,
@@ -298,17 +299,40 @@ async function fetchImageBlob(url: string): Promise<Blob> {
     if (!res.ok) throw new Error(`读取图片数据失败 (${res.status})`);
     return res.blob();
   }
+  let lastStatus: number | undefined;
   try {
-    const res = await fetch(url, { credentials: 'include' });
+    const res = await fetch(url, {
+      credentials: 'include',
+      cache: 'force-cache',
+    });
     if (res.ok) return await res.blob();
+    lastStatus = res.status;
   } catch {
     // Fallback to anonymous fetch
   }
   const res = await fetch(url, { credentials: 'omit' });
   if (!res.ok) {
-    throw new Error(`拉取图片失败 (${res.status})`);
+    throw new Error(`拉取图片失败 (${res.status || lastStatus || '请求异常'})`);
   }
   return res.blob();
+}
+
+async function handleCaptureVisibleTab(
+  sender: chrome.runtime.MessageSender,
+): Promise<CaptureVisibleTabResponse> {
+  try {
+    const windowId = sender.tab?.windowId;
+    const dataUrl =
+      typeof windowId === 'number'
+        ? await chrome.tabs.captureVisibleTab(windowId, { format: 'png' })
+        : await chrome.tabs.captureVisibleTab({ format: 'png' });
+    return { ok: true, dataUrl };
+  } catch (err) {
+    return {
+      ok: false,
+      error: err instanceof Error ? err.message : String(err),
+    };
+  }
 }
 
 function blobToDataUrl(blob: Blob): Promise<string> {
@@ -386,7 +410,16 @@ async function handleImageTranslate(
       if (!req.imageUrl) {
         return { ok: false, error: '未提供图片地址' };
       }
-      const blob = await fetchImageBlob(req.imageUrl);
+      let blob: Blob;
+      try {
+        blob = await fetchImageBlob(req.imageUrl);
+      } catch (fetchErr) {
+        return {
+          ok: false,
+          fetchFailed: true,
+          error: fetchErr instanceof Error ? fetchErr.message : String(fetchErr),
+        };
+      }
       const converted = await compressBlobToJpegDataUrl(blob, settings.imageMaxDimension);
       if ('needsContentRasterize' in converted) {
         return {
@@ -535,7 +568,7 @@ export default defineBackground(() => {
     });
   });
 
-  chrome.runtime.onMessage.addListener((raw: unknown, _sender, sendResponse) => {
+  chrome.runtime.onMessage.addListener((raw: unknown, sender, sendResponse) => {
     const req = raw as RuntimeRequest;
     if (!req || typeof req !== 'object') return false;
 
@@ -613,6 +646,11 @@ export default defineBackground(() => {
 
     if (req.type === 'TRANSLATE_IMAGE') {
       void handleImageTranslate(req).then(sendResponse);
+      return true;
+    }
+
+    if (req.type === 'CAPTURE_VISIBLE_TAB') {
+      void handleCaptureVisibleTab(sender).then(sendResponse);
       return true;
     }
 

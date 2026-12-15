@@ -50,6 +50,7 @@ export type RuntimeRequest =
       height?: number;
       bypassCache?: boolean;
     }
+  | { type: 'CAPTURE_VISIBLE_TAB' }
   | { type: 'GET_CACHE_STATS' }
   | { type: 'CLEAR_CACHE' }
   | { type: 'OPEN_OPTIONS' };
@@ -64,6 +65,13 @@ export interface ImageTranslateResponse {
   result?: ImageTranslateResult;
   error?: string;
   code?: string;
+  fetchFailed?: boolean;
+}
+
+export interface CaptureVisibleTabResponse {
+  ok: boolean;
+  dataUrl?: string;
+  error?: string;
 }
 
 export type TabCommand =
