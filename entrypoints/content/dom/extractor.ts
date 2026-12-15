@@ -1,3 +1,12 @@
+import { extractRichText, type InlineSlot } from './inline-markup';
+
+export interface TranslatableItem {
+  element: HTMLElement;
+  text: string;
+  serializedText: string;
+  slots: InlineSlot[];
+}
+
 const BLOCK_TAGS = new Set([
   'P',
   'H1',
@@ -28,6 +37,19 @@ const CONTAINER_TAGS = new Set([
   'ASIDE',
   'SPAN',
   'A',
+  'BUTTON',
+  'LABEL',
+  'STRONG',
+  'EM',
+  'B',
+  'I',
+  'SMALL',
+  'MARK',
+  'ABBR',
+  'TIME',
+  'CITE',
+  'Q',
+  'DIALOG',
 ]);
 
 const SKIP_TAGS = new Set([
@@ -52,23 +74,10 @@ const SKIP_TAGS = new Set([
   'IFRAME',
   'OBJECT',
   'EMBED',
-  'BUTTON',
-  'NAV',
-  'MENU',
-  'DIALOG',
   'KT-TRANS',
 ]);
 
 const SKIP_ROLES = new Set([
-  'navigation',
-  'menubar',
-  'menu',
-  'menuitem',
-  'menuitemcheckbox',
-  'menuitemradio',
-  'toolbar',
-  'tablist',
-  'tab',
   'combobox',
   'listbox',
   'option',
@@ -77,7 +86,6 @@ const SKIP_ROLES = new Set([
   'switch',
   'slider',
   'progressbar',
-  'tooltip',
   'scrollbar',
 ]);
 
@@ -139,21 +147,6 @@ function detectRealLayout(): boolean {
   return rect.width > 0;
 }
 
-function isCompactNavList(el: Element): boolean {
-  const items = Array.from(el.children).filter((c) => c.tagName === 'LI');
-  if (items.length === 0) return false;
-  let compactCount = 0;
-  for (const li of items) {
-    const text = (li.textContent ?? '').replace(/\s+/g, ' ').trim();
-    const hasLinkOrButton = Boolean(li.querySelector('a, button'));
-    const hasProseBlock = Boolean(li.querySelector('p, blockquote, article'));
-    if (!hasProseBlock && text.length <= 60 && (hasLinkOrButton || text.split(' ').length <= 5)) {
-      compactCount++;
-    }
-  }
-  return compactCount / items.length >= 0.7;
-}
-
 export function isIgnoredElement(el: Element): boolean {
   if (SKIP_TAGS.has(el.tagName)) return true;
   if (el.getAttribute('translate') === 'no') return true;
@@ -165,21 +158,14 @@ export function isIgnoredElement(el: Element): boolean {
   if (el.getAttribute('aria-hidden') === 'true') return true;
   const role = el.getAttribute('role')?.trim().toLowerCase();
   if (role && SKIP_ROLES.has(role)) return true;
-  if (
-    (el.tagName === 'UL' || el.tagName === 'OL') &&
-    el.closest('header') &&
-    !el.closest('article, main') &&
-    isCompactNavList(el)
-  ) {
-    return true;
-  }
   return false;
 }
 
-function isElementHidden(el: Element, hasRealLayout: boolean): boolean {
+export function isElementHidden(el: Element, hasRealLayout: boolean): boolean {
   if (el instanceof HTMLElement && el.hidden) return true;
   if (el.hasAttribute('hidden') || el.hasAttribute('inert')) return true;
   if (el.getAttribute('aria-hidden') === 'true') return true;
+  if (el.tagName === 'DIALOG' && !el.hasAttribute('open')) return true;
 
   const parent = el.parentElement;
   if (
@@ -285,6 +271,15 @@ export function shouldTranslateText(text: string, targetLang: string): boolean {
   if (/^[\w.+-]+@[\w.-]+\.[a-z]{2,}$/i.test(clean)) return false;
   if (/^[\d\s.,:%+\-*/=()[\]{}<>!?@#$^&|~`'"\\/_]+$/.test(clean)) return false;
 
+  // Skip keyboard shortcut hints like Ctrl K, Cmd+K, Alt+T, Shift+P
+  if (
+    /^(?:Ctrl|Cmd|Command|Alt|Option|Shift|Meta|Esc|Enter|Tab)(?:\s*[+\s]\s*[A-Za-z0-9]{1,3})?$/i.test(
+      clean,
+    )
+  ) {
+    return false;
+  }
+
   // Skip slash-delimited repo slugs / paths and colon-prefixed identifiers without spaces
   if (/^[\w.-]+(?:\/[\w.-]+)+$/.test(clean)) return false;
   if (/^[A-Za-z][\w.-]*:[\w./-]+$/.test(clean)) return false;
@@ -322,10 +317,64 @@ export function shouldTranslateText(text: string, targetLang: string): boolean {
   return true;
 }
 
+const INLINE_PHRASING_TAGS = new Set([
+  'SPAN',
+  'STRONG',
+  'B',
+  'EM',
+  'I',
+  'U',
+  'S',
+  'DEL',
+  'INS',
+  'MARK',
+  'SUP',
+  'SUB',
+  'SMALL',
+  'ABBR',
+  'TIME',
+  'CITE',
+  'Q',
+  'A',
+  'CODE',
+  'KBD',
+  'SAMP',
+  'VAR',
+]);
+
+const DECORATIVE_MEDIA_TAGS = new Set(['SVG', 'IMG', 'PICTURE']);
+
+function isMediaOnlyContainer(el: Element, hasRealLayout: boolean): boolean {
+  const tag = el.tagName.toUpperCase();
+  if (tag !== 'DIV' && tag !== 'SPAN') return false;
+  if (isIgnoredElement(el) || isElementHidden(el, hasRealLayout)) return false;
+  const role = el.getAttribute('role')?.trim().toLowerCase();
+  if (role && (WIDGET_ROLES.has(role) || SKIP_ROLES.has(role))) return false;
+  if ((el.textContent ?? '').trim().length > 0) return false;
+  let hasMedia = false;
+  const check = (node: Element): boolean => {
+    for (let i = 0; i < node.children.length; i++) {
+      const child = node.children[i]!;
+      const cTag = child.tagName.toUpperCase();
+      if (DECORATIVE_MEDIA_TAGS.has(cTag)) {
+        hasMedia = true;
+        continue;
+      }
+      if (cTag === 'DIV' || cTag === 'SPAN') {
+        if (!check(child)) return false;
+        continue;
+      }
+      return false;
+    }
+    return true;
+  };
+  return check(el) && hasMedia;
+}
+
 function hasDirectText(el: Element): boolean {
   for (let i = 0; i < el.childNodes.length; i++) {
     const child = el.childNodes[i]!;
-    if (child.nodeType === 3 && (child.nodeValue ?? '').trim().length >= 2) {
+    if (child.nodeType === 3 && (child.nodeValue ?? '').trim().length >= 1) {
       return true;
     }
   }
@@ -333,13 +382,7 @@ function hasDirectText(el: Element): boolean {
 }
 
 function hasSignificantDirectText(el: Element): boolean {
-  for (let i = 0; i < el.childNodes.length; i++) {
-    const child = el.childNodes[i]!;
-    if (child.nodeType === 3 && (child.nodeValue ?? '').trim().length > 0) {
-      return true;
-    }
-  }
-  return false;
+  return hasDirectText(el);
 }
 
 function hasNestedBlockOrWidget(el: Element, hasRealLayout: boolean): boolean {
@@ -348,6 +391,7 @@ function hasNestedBlockOrWidget(el: Element, hasRealLayout: boolean): boolean {
       const child = node.children[i]!;
       if (child.tagName === 'KT-TRANS') continue;
       if (isElementHidden(child, hasRealLayout)) continue;
+      if (isMediaOnlyContainer(child, hasRealLayout)) continue;
       if (STRUCTURAL_OR_WIDGET_TAGS.has(child.tagName)) return true;
       const role = child.getAttribute('role')?.trim().toLowerCase();
       if (role && (WIDGET_ROLES.has(role) || SKIP_ROLES.has(role))) return true;
@@ -357,6 +401,32 @@ function hasNestedBlockOrWidget(el: Element, hasRealLayout: boolean): boolean {
     return false;
   };
   return walkChildren(el);
+}
+
+function isInlineProseContainer(el: Element, hasRealLayout: boolean): boolean {
+  if (el.tagName !== 'DIV') return false;
+  if (typeof getComputedStyle === 'function') {
+    const display = getComputedStyle(el).display;
+    if (display && display !== 'block' && display !== 'flow-root') {
+      return false;
+    }
+  }
+  let phrasingCount = 0;
+  let linkCount = 0;
+  for (let i = 0; i < el.children.length; i++) {
+    const child = el.children[i]!;
+    if (child.tagName === 'KT-TRANS') continue;
+    if (isElementHidden(child, hasRealLayout)) continue;
+    if (isMediaOnlyContainer(child, hasRealLayout)) continue;
+    const tag = child.tagName.toUpperCase();
+    if (!INLINE_PHRASING_TAGS.has(tag)) return false;
+    if (tag === 'A') linkCount++;
+    phrasingCount++;
+  }
+  if (phrasingCount < 2) return false;
+  // Do not merge pure link lists (e.g. <div><a>Home</a><a>Docs</a></div>) into one string
+  if (linkCount === phrasingCount && !hasDirectText(el)) return false;
+  return true;
 }
 
 function unwrapSingleTextWrapper(
@@ -369,7 +439,8 @@ function unwrapSingleTextWrapper(
     const meaningfulChildren: Element[] = [];
     for (let i = 0; i < current.children.length; i++) {
       const child = current.children[i]!;
-      if (MEDIA_OR_LINE_BREAK_TAGS.has(child.tagName)) continue;
+      if (MEDIA_OR_LINE_BREAK_TAGS.has(child.tagName.toUpperCase())) continue;
+      if (isMediaOnlyContainer(child, hasRealLayout)) continue;
       if (isElementHidden(child, hasRealLayout)) continue;
       if (isIgnoredElement(child)) continue;
       meaningfulChildren.push(child);
@@ -391,8 +462,8 @@ function unwrapSingleTextWrapper(
 export function extractTranslatableElements(
   root: ParentNode,
   targetLang: string,
-): Array<{ element: HTMLElement; text: string }> {
-  const results: Array<{ element: HTMLElement; text: string }> = [];
+): TranslatableItem[] {
+  const results: TranslatableItem[] = [];
   const seen = new Set<HTMLElement>();
   const hasRealLayout = detectRealLayout();
 
@@ -405,17 +476,25 @@ export function extractTranslatableElements(
       BLOCK_TAGS.has(tag) && !hasNestedBlockOrWidget(node, hasRealLayout);
     const isLeafContainer =
       CONTAINER_TAGS.has(tag) &&
-      hasDirectText(node) &&
-      !hasNestedBlockOrWidget(node, hasRealLayout);
+      !hasNestedBlockOrWidget(node, hasRealLayout) &&
+      (hasDirectText(node) || isInlineProseContainer(node, hasRealLayout));
 
     if ((isDirectBlock || isLeafContainer) && node instanceof HTMLElement) {
       const targetEl = unwrapSingleTextWrapper(node, hasRealLayout);
       if (!seen.has(node) && !seen.has(targetEl)) {
-        const text = extractCleanText(targetEl, hasRealLayout);
-        if (shouldTranslateText(text, targetLang)) {
+        const rich = extractRichText(targetEl, {
+          isIgnored: isIgnoredElement,
+          isHidden: (child) => isElementHidden(child, hasRealLayout),
+        });
+        if (shouldTranslateText(rich.proseText, targetLang)) {
           seen.add(node);
           seen.add(targetEl);
-          results.push({ element: targetEl, text });
+          results.push({
+            element: targetEl,
+            text: rich.plainText,
+            serializedText: rich.serializedText,
+            slots: rich.slots,
+          });
           return;
         }
       }

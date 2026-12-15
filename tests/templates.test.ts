@@ -1,6 +1,9 @@
 import { describe, expect, it } from 'vitest';
 import { buildTextCacheKey } from '../src/lib/cache';
-import { buildBatchTranslationMessages } from '../src/lib/llm/prompts';
+import {
+  buildBatchTranslationMessages,
+  buildSelectionMessages,
+} from '../src/lib/llm/prompts';
 import {
   filterTranslationTemplates,
   resolveEffectiveTemplateId,
@@ -77,6 +80,15 @@ describe('translation templates', () => {
     expect(system).toContain('Technology Expert');
     expect(system).toContain('huggingface.co');
     expect(system).toContain('Qwen3.8 Model Card');
+  });
+
+  it('includes inline markup guidance in selection messages only when input contains tags', () => {
+    const plain = buildSelectionMessages('Plain sentence.', 'zh-CN');
+    expect(String(plain[0]?.content ?? '')).not.toContain('<t0>');
+
+    const rich = buildSelectionMessages('Call <x0/> via <t1>CLI</t1>.', 'zh-CN');
+    expect(String(rich[0]?.content ?? '')).toContain('<t0>...</t0>');
+    expect(String(rich[0]?.content ?? '')).toContain('<x0/>');
   });
 });
 

@@ -168,7 +168,11 @@ export const App: React.FC = () => {
       : null;
 
   return (
-    <div className="relative w-[360px] bg-slate-50 p-3.5 text-slate-800">
+    <div
+      className={`relative w-[360px] bg-slate-50 p-3.5 text-slate-800 ${
+        showTemplatePicker ? 'min-h-[410px]' : ''
+      }`}
+    >
       {/* Header */}
       <div className="mb-3 flex items-center justify-between">
         <div className="flex items-center gap-2">
@@ -404,7 +408,7 @@ export const App: React.FC = () => {
       )}
 
       {showTemplatePicker && (
-        <div className="absolute inset-0 z-20 flex flex-col bg-white p-3.5">
+        <div className="absolute inset-0 z-20 flex flex-col overflow-hidden bg-white p-3.5">
           <TemplatePicker
             title="选择翻译模板"
             value={settings.translationTemplate}

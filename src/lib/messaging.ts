@@ -46,6 +46,8 @@ export type RuntimeRequest =
       type: 'TRANSLATE_IMAGE';
       imageUrl?: string;
       inlineDataUrl?: string;
+      width?: number;
+      height?: number;
       bypassCache?: boolean;
     }
   | { type: 'GET_CACHE_STATS' }

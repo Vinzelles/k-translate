@@ -18,6 +18,7 @@ export interface ImageTextBlock {
   original: string;
   translated: string;
   bboxValid: boolean;
+  orientation?: 'horizontal' | 'vertical';
 }
 
 export interface ImageTranslateResult {

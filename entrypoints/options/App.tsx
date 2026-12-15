@@ -970,7 +970,7 @@ export const App: React.FC = () => {
               {/* Translation style selector + live preview */}
               <div>
                 <label className="mb-2 block text-xs font-medium text-slate-600">
-                  译文样式
+                  双语译文样式（仅在「双语对照」模式下生效，切换「仅显示译文」时自动忽略）
                 </label>
                 <div className="grid grid-cols-2 gap-2.5 sm:grid-cols-4">
                   {(

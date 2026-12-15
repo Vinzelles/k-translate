@@ -39,7 +39,7 @@ export function buildTextCacheKey(
   modelId: string,
   promptFingerprint = '',
 ): string {
-  return `t:${hashKey(`${targetLang}\u0000${modelId}\u0000${promptFingerprint}\u0000${text}`)}`;
+  return `t2:${hashKey(`${targetLang}\u0000${modelId}\u0000${promptFingerprint}\u0000${text}`)}`;
 }
 
 export function buildImageCacheKey(
@@ -47,7 +47,7 @@ export function buildImageCacheKey(
   targetLang: string,
   modelId: string,
 ): string {
-  return `i:${hashKey(`${targetLang}\u0000${modelId}\u0000${imageFingerprint}`)}`;
+  return `i2:${hashKey(`${targetLang}\u0000${modelId}\u0000${imageFingerprint}`)}`;
 }
 
 function openDb(): Promise<IDBDatabase | null> {

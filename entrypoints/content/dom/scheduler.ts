@@ -15,11 +15,13 @@ import {
   type Settings,
 } from '../../../src/lib/storage';
 import { extractTranslatableElements } from './extractor';
+import { stripInlineMarkup, type InlineSlot } from './inline-markup';
 import {
   applyDisplaySettings,
-  createOrUpdateTranslationNode,
   removeAllTranslations,
   removeTranslationNode,
+  renderTranslation,
+  syncAllDisplayModes,
 } from './renderer';
 
 export interface TranslationProgress {
@@ -34,6 +36,8 @@ export interface TranslationProgress {
 interface TrackedItem {
   element: HTMLElement;
   text: string;
+  serializedText: string;
+  slots: InlineSlot[];
   state: 'queued' | 'pending' | 'streaming' | 'done' | 'error';
   translatedText?: string;
 }
@@ -55,7 +59,10 @@ export class PageTranslationController {
   private intersectionObserver: IntersectionObserver | null = null;
   private mutationObserver: MutationObserver | null = null;
   private mutationTimer: ReturnType<typeof setTimeout> | null = null;
+  private interactionTimer: ReturnType<typeof setTimeout> | null = null;
   private batchTimer: ReturnType<typeof setTimeout> | null = null;
+  private handleToggleReveal: (() => void) | null = null;
+  private handleClickReveal: ((e: MouseEvent) => void) | null = null;
   private listeners = new Set<ProgressListener>();
   private requestSeq = 0;
   private batchCallbacks = new Map<
@@ -85,6 +92,25 @@ export class PageTranslationController {
     );
   }
 
+  private withMutedObserver(fn: () => void): void {
+    try {
+      fn();
+    } finally {
+      this.mutationObserver?.takeRecords();
+    }
+  }
+
+  private isInsideTrackedElement(node: Node): boolean {
+    let cur: Node | null = node;
+    while (cur) {
+      if (cur instanceof HTMLElement && this.tracked.has(cur)) {
+        return true;
+      }
+      cur = cur.parentNode;
+    }
+    return false;
+  }
+
   updateSettings(next: Settings): void {
     const prev = this.settings;
     const needsRetranslate =
@@ -103,7 +129,12 @@ export class PageTranslationController {
 
     this.settings = next;
     if (this.active) {
-      applyDisplaySettings(this.settings.displayMode, this.settings.translationStyle);
+      this.withMutedObserver(() => {
+        syncAllDisplayModes(
+          this.settings.displayMode,
+          this.settings.translationStyle,
+        );
+      });
     }
     this.emitProgress();
   }
@@ -143,7 +174,9 @@ export class PageTranslationController {
   setDisplayMode(mode: DisplayMode): void {
     this.settings = { ...this.settings, displayMode: mode };
     if (this.active) {
-      applyDisplaySettings(mode, this.settings.translationStyle);
+      this.withMutedObserver(() => {
+        syncAllDisplayModes(mode, this.settings.translationStyle);
+      });
     } else if (mode !== 'original') {
       this.start();
       return;
@@ -190,16 +223,30 @@ export class PageTranslationController {
       clearTimeout(this.mutationTimer);
       this.mutationTimer = null;
     }
+    if (this.interactionTimer) {
+      clearTimeout(this.interactionTimer);
+      this.interactionTimer = null;
+    }
+    if (this.handleToggleReveal) {
+      document.removeEventListener('toggle', this.handleToggleReveal, true);
+      this.handleToggleReveal = null;
+    }
+    if (this.handleClickReveal) {
+      document.removeEventListener('click', this.handleClickReveal, true);
+      this.handleClickReveal = null;
+    }
 
     this.intersectionObserver?.disconnect();
     this.intersectionObserver = null;
+    this.withMutedObserver(() => {
+      removeAllTranslations();
+    });
     this.mutationObserver?.disconnect();
     this.mutationObserver = null;
     this.port?.disconnect();
     this.port = null;
 
     this.tracked.clear();
-    removeAllTranslations();
     this.emitProgress();
   }
 
@@ -265,13 +312,15 @@ export class PageTranslationController {
 
     this.mutationObserver = new MutationObserver((mutations) => {
       if (!this.active) return;
-      const hasExternalAdd = mutations.some((m) =>
-        Array.from(m.addedNodes).some(
-          (n) =>
-            n instanceof HTMLElement &&
-            n.tagName !== 'KT-TRANS' &&
-            !n.closest('kt-trans'),
-        ),
+      const hasExternalAdd = mutations.some(
+        (m) =>
+          !this.isInsideTrackedElement(m.target) &&
+          Array.from(m.addedNodes).some(
+            (n) =>
+              n instanceof HTMLElement &&
+              n.tagName !== 'KT-TRANS' &&
+              !n.closest('kt-trans'),
+          ),
       );
       if (!hasExternalAdd) return;
 
@@ -286,6 +335,31 @@ export class PageTranslationController {
       childList: true,
       subtree: true,
     });
+
+    const scheduleInteractionRescan = () => {
+      if (!this.active) return;
+      if (this.interactionTimer) clearTimeout(this.interactionTimer);
+      this.interactionTimer = setTimeout(() => {
+        if (!this.active) return;
+        this.scanRoot(document.body);
+      }, 450);
+    };
+
+    this.handleToggleReveal = () => {
+      scheduleInteractionRescan();
+    };
+    this.handleClickReveal = (e: MouseEvent) => {
+      const target = e.target;
+      if (
+        target instanceof Element &&
+        (target.closest('k-translate-ui') || target.closest('kt-trans'))
+      ) {
+        return;
+      }
+      scheduleInteractionRescan();
+    };
+    document.addEventListener('toggle', this.handleToggleReveal, true);
+    document.addEventListener('click', this.handleClickReveal, true);
   }
 
   private pruneDisconnected(): void {
@@ -308,11 +382,13 @@ export class PageTranslationController {
     const aboveItems: TrackedItem[] = [];
     const vh = window.innerHeight || 900;
 
-    for (const { element, text } of candidates) {
+    for (const { element, text, serializedText, slots } of candidates) {
       if (this.tracked.has(element)) continue;
       const item: TrackedItem = {
         element,
         text,
+        serializedText,
+        slots,
         state: 'pending',
       };
       this.tracked.set(element, item);
@@ -342,7 +418,10 @@ export class PageTranslationController {
       this.settings,
       getActiveTextProfile(this.settings),
     );
-    let queuedChars = this.pendingQueue.reduce((acc, it) => acc + it.text.length, 0);
+    let queuedChars = this.pendingQueue.reduce(
+      (acc, it) => acc + it.serializedText.length,
+      0,
+    );
     let queuedCount = this.pendingQueue.length;
 
     for (const { item, isNear } of ordered) {
@@ -352,7 +431,7 @@ export class PageTranslationController {
       ) {
         item.state = 'queued';
         this.pendingQueue.push(item);
-        queuedChars += item.text.length;
+        queuedChars += item.serializedText.length;
         queuedCount++;
       } else {
         this.intersectionObserver?.observe(item.element);
@@ -389,7 +468,7 @@ export class PageTranslationController {
 
       while (this.pendingQueue.length > 0) {
         const next = this.pendingQueue[0]!;
-        const nextLen = next.text.length;
+        const nextLen = next.serializedText.length;
         if (
           batch.length > 0 &&
           (batch.length >= limits.maxItems ||
@@ -415,11 +494,15 @@ export class PageTranslationController {
     const payloadItems = batch.map((item, idx) => {
       item.state = 'streaming';
       itemsByIndex.set(idx, item);
-      createOrUpdateTranslationNode(item.element, {
-        state: 'loading',
-        text: '翻译中…',
+      this.withMutedObserver(() => {
+        renderTranslation(item.element, {
+          mode: this.settings.displayMode,
+          state: 'loading',
+          text: '翻译中…',
+          slots: item.slots,
+        });
       });
-      return { index: idx, text: item.text };
+      return { index: idx, text: item.serializedText };
     });
 
     this.inFlightBatches++;
@@ -465,17 +548,24 @@ export class PageTranslationController {
       if (msg.done) {
         item.state = 'done';
         if (
-          normalizeForComparison(msg.text) === normalizeForComparison(item.text)
+          normalizeForComparison(stripInlineMarkup(msg.text)) ===
+          normalizeForComparison(item.text)
         ) {
-          removeTranslationNode(item.element);
+          this.withMutedObserver(() => {
+            removeTranslationNode(item.element);
+          });
           this.emitProgress();
           return;
         }
       }
 
-      createOrUpdateTranslationNode(item.element, {
-        state: msg.done ? 'done' : 'streaming',
-        text: msg.text,
+      this.withMutedObserver(() => {
+        renderTranslation(item.element, {
+          mode: this.settings.displayMode,
+          state: msg.done ? 'done' : 'streaming',
+          text: msg.text,
+          slots: item.slots,
+        });
       });
       if (msg.done) {
         this.emitProgress();
@@ -484,47 +574,57 @@ export class PageTranslationController {
     }
 
     if (msg.type === 'COMPLETE') {
-      for (const item of entry.itemsByIndex.values()) {
-        if (item.state === 'streaming') {
-          if (item.translatedText?.trim()) {
-            const finalText = item.translatedText.trim();
-            item.state = 'done';
-            if (
-              normalizeForComparison(finalText) ===
-              normalizeForComparison(item.text)
-            ) {
-              removeTranslationNode(item.element);
+      this.withMutedObserver(() => {
+        for (const item of entry.itemsByIndex.values()) {
+          if (item.state === 'streaming') {
+            if (item.translatedText?.trim()) {
+              const finalText = item.translatedText.trim();
+              item.state = 'done';
+              if (
+                normalizeForComparison(stripInlineMarkup(finalText)) ===
+                normalizeForComparison(item.text)
+              ) {
+                removeTranslationNode(item.element);
+              } else {
+                renderTranslation(item.element, {
+                  mode: this.settings.displayMode,
+                  state: 'done',
+                  text: finalText,
+                  slots: item.slots,
+                });
+              }
             } else {
-              createOrUpdateTranslationNode(item.element, {
-                state: 'done',
-                text: finalText,
+              item.state = 'error';
+              renderTranslation(item.element, {
+                mode: this.settings.displayMode,
+                state: 'error',
+                text: '译文为空，点击重试',
+                slots: item.slots,
+                onRetry: () => this.retrySingleItem(item),
               });
             }
-          } else {
-            item.state = 'error';
-            createOrUpdateTranslationNode(item.element, {
-              state: 'error',
-              text: '译文为空，点击重试',
-              onRetry: () => this.retrySingleItem(item),
-            });
           }
         }
-      }
+      });
       entry.onFinish();
       return;
     }
 
     if (msg.type === 'ERROR') {
-      for (const item of entry.itemsByIndex.values()) {
-        if (item.state !== 'done') {
-          item.state = 'error';
-          createOrUpdateTranslationNode(item.element, {
-            state: 'error',
-            text: `翻译失败（点击重试）：${msg.error}`,
-            onRetry: () => this.retrySingleItem(item),
-          });
+      this.withMutedObserver(() => {
+        for (const item of entry.itemsByIndex.values()) {
+          if (item.state !== 'done') {
+            item.state = 'error';
+            renderTranslation(item.element, {
+              mode: this.settings.displayMode,
+              state: 'error',
+              text: `翻译失败（点击重试）：${msg.error}`,
+              slots: item.slots,
+              onRetry: () => this.retrySingleItem(item),
+            });
+          }
         }
-      }
+      });
       entry.onFinish();
     }
   }

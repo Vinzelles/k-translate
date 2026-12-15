@@ -1,5 +1,10 @@
 import { describe, expect, it } from 'vitest';
 import {
+  computeImageContentRect,
+  fitFontSize,
+  isVerticalTextBox,
+} from '../entrypoints/content/image/color-sampler';
+import {
   StreamingBatchParser,
   parseImageTranslationResponse,
   stripThinkTags,
@@ -116,5 +121,186 @@ describe('parseImageTranslationResponse', () => {
     });
     const res = parseImageTranslationResponse(raw, 'overlap-vlm');
     expect(res.validOverlay).toBe(false);
+  });
+
+  it('parses explicit named xmin/ymin/xmax/ymax and orientation fields', () => {
+    const raw = JSON.stringify({
+      blocks: [
+        {
+          xmin: 120,
+          ymin: 770,
+          xmax: 960,
+          ymax: 910,
+          orientation: 'horizontal',
+          original: '文民統制上の課題あった',
+          translated: '文民统制方面存在问题',
+        },
+        {
+          xmin: 20,
+          ymin: 180,
+          xmax: 95,
+          ymax: 820,
+          orientation: 'vertical',
+          original: '小泉防衛大臣',
+          translated: '小泉防卫大臣',
+        },
+      ],
+    });
+    const res = parseImageTranslationResponse(raw, 'gpt-5-mini');
+    expect(res.validOverlay).toBe(true);
+    expect(res.blocks[0]?.bbox).toEqual([770, 120, 910, 960]);
+    expect(res.blocks[0]?.orientation).toBe('horizontal');
+    expect(res.blocks[1]?.bbox).toEqual([180, 20, 820, 95]);
+    expect(res.blocks[1]?.orientation).toBe('vertical');
+  });
+
+  it('parses size-based {x, y, width, height} object coordinates', () => {
+    const raw = JSON.stringify({
+      blocks: [
+        {
+          bbox: { x: 100, y: 750, width: 800, height: 150 },
+          original: 'Headline text',
+          translated: '新闻标题',
+        },
+      ],
+    });
+    const res = parseImageTranslationResponse(raw, 'custom-vlm');
+    expect(res.validOverlay).toBe(true);
+    expect(res.blocks[0]?.bbox).toEqual([750, 100, 900, 900]);
+  });
+
+  it('rescales pixel coordinates > 1000 against image dimensions', () => {
+    const raw = JSON.stringify({
+      blocks: [
+        {
+          xmin: 160,
+          ymin: 540,
+          xmax: 1120,
+          ymax: 684,
+          original: 'News ticker',
+          translated: '新闻字幕',
+        },
+      ],
+    });
+    const res = parseImageTranslationResponse(raw, 'pixel-vlm', {
+      imageWidth: 1280,
+      imageHeight: 720,
+    });
+    expect(res.validOverlay).toBe(true);
+    expect(res.blocks[0]?.bbox).toEqual([750, 125, 950, 875]);
+  });
+
+  it('auto-corrects transposed [xmin, ymin, xmax, ymax] arrays on 16:9 thumbnails', () => {
+    const singleBannerRaw = JSON.stringify({
+      blocks: [
+        {
+          bbox: [130, 770, 950, 910],
+          original: '文民統制上の課題あった',
+          translated: '文民统制方面存在问题',
+        },
+      ],
+    });
+    const singleRes = parseImageTranslationResponse(singleBannerRaw, 'xyxy-vlm', {
+      imageWidth: 1280,
+      imageHeight: 720,
+    });
+    expect(singleRes.validOverlay).toBe(true);
+    expect(singleRes.blocks[0]?.bbox).toEqual([770, 130, 910, 950]);
+
+    const mixedRaw = JSON.stringify({
+      blocks: [
+        {
+          bbox: [130, 770, 950, 910],
+          orientation: 'horizontal',
+          original: '文民統制上の課題あった',
+          translated: '文民统制方面存在问题',
+        },
+        {
+          bbox: [20, 180, 95, 820],
+          orientation: 'vertical',
+          original: '小泉防衛大臣',
+          translated: '小泉防卫大臣',
+        },
+      ],
+    });
+    const mixedRes = parseImageTranslationResponse(mixedRaw, 'xyxy-vlm', {
+      imageWidth: 1280,
+      imageHeight: 720,
+    });
+    expect(mixedRes.validOverlay).toBe(true);
+    expect(mixedRes.blocks[0]?.bbox).toEqual([770, 130, 910, 950]);
+    expect(mixedRes.blocks[1]?.bbox).toEqual([180, 20, 820, 95]);
+  });
+});
+
+describe('image geometry & typography helpers', () => {
+  it('computes content rect for object-fit cover and contain accurately', () => {
+    // 4:3 image inside 16:9 container with object-fit: cover crops top & bottom equally
+    const coverRect = computeImageContentRect(
+      { width: 320, height: 180 },
+      800,
+      600,
+      'cover',
+      '50% 50%',
+    );
+    expect(coverRect.width).toBeCloseTo(320);
+    expect(coverRect.height).toBeCloseTo(240);
+    expect(coverRect.left).toBeCloseTo(0);
+    expect(coverRect.top).toBeCloseTo(-30);
+
+    // 16:9 image inside 4:3 container with object-fit: contain letterboxes top & bottom
+    const containRect = computeImageContentRect(
+      { width: 400, height: 300 },
+      1280,
+      720,
+      'contain',
+      '50% 50%',
+    );
+    expect(containRect.width).toBeCloseTo(400);
+    expect(containRect.height).toBeCloseTo(225);
+    expect(containRect.left).toBeCloseTo(0);
+    expect(containRect.top).toBeCloseTo(37.5);
+  });
+
+  it('fits font sizes cleanly and detects vertical CJK text boxes', () => {
+    const bigBannerSize = fitFontSize('文民统制方面存在问题', 360, 48);
+    expect(bigBannerSize).toBeGreaterThanOrEqual(24);
+    expect(bigBannerSize).toBeLessThanOrEqual(44);
+
+    expect(
+      isVerticalTextBox(
+        {
+          bbox: [180, 20, 820, 95],
+          original: '小泉防衛大臣',
+          translated: '小泉防卫大臣',
+          bboxValid: true,
+        },
+        36,
+        160,
+      ),
+    ).toBe(true);
+
+    expect(
+      isVerticalTextBox(
+        {
+          bbox: [770, 130, 910, 950],
+          original: 'News',
+          translated: '新闻',
+          bboxValid: true,
+          orientation: 'horizontal',
+        },
+        300,
+        40,
+      ),
+    ).toBe(false);
+
+    const cardTitleSize = fitFontSize('如何逃出我主人（主人）的手掌心', 165, 115);
+    const usableW = 165 - 10;
+    const usableH = 115 - 8;
+    const charsPerLine = Math.max(1, Math.floor(usableW / (cardTitleSize * 1.08)));
+    const effectivePerLine = Math.max(1, charsPerLine - (charsPerLine >= 3 ? 0.65 : 0.25));
+    const estimatedLines = Math.ceil(14 / effectivePerLine);
+    expect(estimatedLines).toBeGreaterThanOrEqual(3);
+    expect(estimatedLines * cardTitleSize * 1.24).toBeLessThanOrEqual(usableH);
   });
 });

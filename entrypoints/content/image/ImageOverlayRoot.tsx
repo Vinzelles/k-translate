@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useLayoutEffect, useRef, useState } from 'react';
 import {
   Check,
   Copy,
@@ -11,7 +11,14 @@ import {
   RefreshCw,
   X,
 } from 'lucide-react';
-import { exportTranslatedImagePng, fitFontSize } from './color-sampler';
+import type { ImageTextBlock } from '../../../src/lib/llm/types';
+import {
+  computeImageContentRect,
+  exportTranslatedImagePng,
+  fitFontSize,
+  isVerticalTextBox,
+  type SampledBoxStyle,
+} from './color-sampler';
 import type {
   ImageTranslationManager,
   ImageViewMode,
@@ -22,11 +29,166 @@ interface ImageOverlayRootProps {
   manager: ImageTranslationManager;
 }
 
+const DEFAULT_OVERLAY_STYLE: SampledBoxStyle = {
+  backgroundColor: 'rgba(15, 23, 42, 0.94)',
+  textColor: '#f8fafc',
+  backdropBlur: true,
+};
+
+interface FittedOverlayBoxProps {
+  block: ImageTextBlock;
+  sampled: SampledBoxStyle;
+  boxW: number;
+  boxH: number;
+  vertical: boolean;
+  trackDomAttr?: boolean;
+}
+
+const FittedOverlayBox: React.FC<FittedOverlayBoxProps> = ({
+  block,
+  sampled,
+  boxW,
+  boxH,
+  vertical,
+  trackDomAttr = true,
+}) => {
+  const [ymin, xmin, ymax, xmax] = block.bbox;
+  const topPct = ymin / 10;
+  const leftPct = xmin / 10;
+  const heightPct = (ymax - ymin) / 10;
+  const widthPct = (xmax - xmin) / 10;
+
+  const initialFontSize = Math.round(
+    vertical
+      ? fitFontSize(block.translated, boxH, boxW)
+      : fitFontSize(block.translated, boxW, boxH),
+  );
+  const roundedW = Math.round(boxW);
+  const roundedH = Math.round(boxH);
+  const inputKey = `${block.translated}::${roundedW}x${roundedH}:${vertical ? 1 : 0}`;
+
+  const boxRef = useRef<HTMLDivElement | null>(null);
+  const [fit, setFit] = useState<{
+    key: string;
+    size: number;
+    alignTop: boolean;
+  }>(() => ({
+    key: inputKey,
+    size: initialFontSize,
+    alignTop: false,
+  }));
+
+  useLayoutEffect(() => {
+    const el = boxRef.current;
+    if (!el || el.clientWidth < 4 || el.clientHeight < 4) return;
+
+    const fitsAt = (size: number): boolean => {
+      el.style.fontSize = `${size}px`;
+      return (
+        el.scrollHeight <= el.clientHeight + 1 &&
+        el.scrollWidth <= el.clientWidth + 1
+      );
+    };
+
+    const applyOverflowAlignment = (overflows: boolean) => {
+      el.style.alignItems = !vertical && overflows ? 'flex-start' : 'center';
+      el.style.justifyContent = vertical && overflows ? 'flex-start' : 'center';
+    };
+
+    applyOverflowAlignment(false);
+    let best = initialFontSize;
+    if (!fitsAt(initialFontSize)) {
+      let lo = 7;
+      let hi = Math.max(7, initialFontSize - 1);
+      best = 7;
+      while (lo <= hi) {
+        const mid = Math.floor((lo + hi) / 2);
+        if (fitsAt(mid)) {
+          best = mid;
+          lo = mid + 1;
+        } else {
+          hi = mid - 1;
+        }
+      }
+      while (best > 7 && !fitsAt(best)) {
+        best -= 1;
+      }
+    }
+
+    const stillOverflows = !fitsAt(best);
+    applyOverflowAlignment(stillOverflows);
+
+    setFit((prev) => {
+      if (
+        prev.key === inputKey &&
+        prev.size === best &&
+        prev.alignTop === stillOverflows
+      ) {
+        return prev;
+      }
+      return { key: inputKey, size: best, alignTop: stillOverflows };
+    });
+  }, [block.translated, roundedW, roundedH, vertical, initialFontSize, inputKey]);
+
+  const activeSize = fit.key === inputKey ? fit.size : initialFontSize;
+  const alignTop = fit.key === inputKey ? fit.alignTop : false;
+  const padding = boxH < 24 || boxW < 40 ? '1px 2px' : '2px 5px';
+
+  return (
+    <div
+      ref={boxRef}
+      data-kt-overlay-box={trackDomAttr ? '1' : undefined}
+      data-kt-orientation={vertical ? 'vertical' : 'horizontal'}
+      title={block.original ? `原文: ${block.original}` : undefined}
+      style={{
+        position: 'absolute',
+        top: `${topPct}%`,
+        left: `${leftPct}%`,
+        width: `${widthPct}%`,
+        height: `${heightPct}%`,
+        boxSizing: 'border-box',
+        backgroundColor: sampled.backgroundColor,
+        boxShadow: `0 0 0 2px ${sampled.backgroundColor}`,
+        color: sampled.textColor,
+        fontSize: `${activeSize}px`,
+        lineHeight: 1.22,
+        padding,
+        alignItems: !vertical && alignTop ? 'flex-start' : 'center',
+        justifyContent: vertical && alignTop ? 'flex-start' : 'center',
+        backdropFilter: sampled.backdropBlur ? 'blur(4px)' : undefined,
+        ...(vertical
+          ? {
+              writingMode: 'vertical-rl' as const,
+              textOrientation: 'upright' as const,
+            }
+          : {}),
+      }}
+      className="pointer-events-auto flex select-text justify-center overflow-hidden rounded text-center font-semibold"
+    >
+      <span
+        style={{
+          maxWidth: '100%',
+          maxHeight: vertical ? '100%' : undefined,
+          minWidth: 0,
+          overflowWrap: 'anywhere',
+          wordBreak: 'normal',
+        }}
+      >
+        {block.translated}
+      </span>
+    </div>
+  );
+};
+
 interface ImageGeometry {
   top: number;
   left: number;
   width: number;
   height: number;
+  contentTop: number;
+  contentLeft: number;
+  contentWidth: number;
+  contentHeight: number;
   visible: boolean;
 }
 
@@ -42,11 +204,23 @@ function measureRect(el: HTMLImageElement): ImageGeometry {
     r.top < vh &&
     r.right > 0 &&
     r.left < vw;
+  const style = getComputedStyle(el);
+  const content = computeImageContentRect(
+    { width: r.width, height: r.height },
+    el.naturalWidth,
+    el.naturalHeight,
+    style.objectFit,
+    style.objectPosition,
+  );
   return {
     top: r.top,
     left: r.left,
     width: r.width,
     height: r.height,
+    contentTop: content.top,
+    contentLeft: content.left,
+    contentWidth: content.width,
+    contentHeight: content.height,
     visible,
   };
 }
@@ -213,46 +387,39 @@ export const ImageOverlayRoot: React.FC<ImageOverlayRootProps> = ({ manager }) =
               {/* In-place overlay text replacement */}
               {item.status === 'done' &&
                 item.viewMode === 'overlay' &&
-                item.result &&
-                item.result.blocks.map((block, idx) => {
-                  if (!block.bboxValid) return null;
-                  const [ymin, xmin, ymax, xmax] = block.bbox;
-                  const topPct = ymin / 10;
-                  const leftPct = xmin / 10;
-                  const heightPct = (ymax - ymin) / 10;
-                  const widthPct = (xmax - xmin) / 10;
-                  const boxW = ((xmax - xmin) / 1000) * geom.width;
-                  const boxH = ((ymax - ymin) / 1000) * geom.height;
-                  const sampled = item.sampledStyles?.[idx] ?? {
-                    backgroundColor: 'rgba(15, 23, 42, 0.86)',
-                    textColor: '#f8fafc',
-                    backdropBlur: true,
-                  };
-                  const fontSize = fitFontSize(block.translated, boxW, boxH);
+                item.result && (
+                  <div
+                    style={{
+                      position: 'absolute',
+                      top: `${geom.contentTop}px`,
+                      left: `${geom.contentLeft}px`,
+                      width: `${geom.contentWidth}px`,
+                      height: `${geom.contentHeight}px`,
+                    }}
+                    className="pointer-events-none"
+                  >
+                    {item.result.blocks.map((block, idx) => {
+                      if (!block.bboxValid) return null;
+                      const [ymin, xmin, ymax, xmax] = block.bbox;
+                      const boxW = ((xmax - xmin) / 1000) * geom.contentWidth;
+                      const boxH = ((ymax - ymin) / 1000) * geom.contentHeight;
+                      const sampled =
+                        item.sampledStyles?.[idx] ?? DEFAULT_OVERLAY_STYLE;
+                      const vertical = isVerticalTextBox(block, boxW, boxH);
 
-                  return (
-                    <div
-                      key={idx}
-                      data-kt-overlay-box="1"
-                      title={block.original ? `原文: ${block.original}` : undefined}
-                      style={{
-                        position: 'absolute',
-                        top: `${topPct}%`,
-                        left: `${leftPct}%`,
-                        width: `${widthPct}%`,
-                        height: `${heightPct}%`,
-                        backgroundColor: sampled.backgroundColor,
-                        color: sampled.textColor,
-                        fontSize: `${fontSize}px`,
-                        lineHeight: 1.22,
-                        backdropFilter: sampled.backdropBlur ? 'blur(4px)' : undefined,
-                      }}
-                      className="pointer-events-auto flex select-text items-center justify-center overflow-hidden rounded px-1 py-0.5 text-center font-semibold shadow-sm"
-                    >
-                      <span className="line-clamp-6 break-words">{block.translated}</span>
-                    </div>
-                  );
-                })}
+                      return (
+                        <FittedOverlayBox
+                          key={idx}
+                          block={block}
+                          sampled={sampled}
+                          boxW={boxW}
+                          boxH={boxH}
+                          vertical={vertical}
+                        />
+                      );
+                    })}
+                  </div>
+                )}
 
               {/* Compact toolbar when done */}
               {item.status === 'done' && (
@@ -445,28 +612,34 @@ export const ImageOverlayRoot: React.FC<ImageOverlayRootProps> = ({ manager }) =
                     className="max-h-[70vh] w-auto rounded-lg object-contain"
                   />
                   {lightboxItem.viewMode !== 'original' &&
-                    lightboxItem.result.blocks.map((b, idx) =>
-                      b.bboxValid ? (
-                        <div
+                    lightboxItem.result.blocks.map((b, idx) => {
+                      if (!b.bboxValid) return null;
+                      const lbW = Math.min(
+                        720,
+                        lightboxItem.element.naturalWidth || 640,
+                      );
+                      const lbH = Math.min(
+                        480,
+                        lightboxItem.element.naturalHeight || 420,
+                      );
+                      const boxW = ((b.bbox[3] - b.bbox[1]) / 1000) * lbW;
+                      const boxH = ((b.bbox[2] - b.bbox[0]) / 1000) * lbH;
+                      const sampled =
+                        lightboxItem.sampledStyles?.[idx] ??
+                        DEFAULT_OVERLAY_STYLE;
+                      const vertical = isVerticalTextBox(b, boxW, boxH);
+                      return (
+                        <FittedOverlayBox
                           key={idx}
-                          style={{
-                            position: 'absolute',
-                            top: `${b.bbox[0] / 10}%`,
-                            left: `${b.bbox[1] / 10}%`,
-                            height: `${(b.bbox[2] - b.bbox[0]) / 10}%`,
-                            width: `${(b.bbox[3] - b.bbox[1]) / 10}%`,
-                            backgroundColor:
-                              lightboxItem.sampledStyles?.[idx]?.backgroundColor ??
-                              'rgba(15,23,42,0.86)',
-                            color:
-                              lightboxItem.sampledStyles?.[idx]?.textColor ?? '#f8fafc',
-                          }}
-                          className="flex items-center justify-center overflow-hidden rounded px-1 text-center text-xs font-semibold"
-                        >
-                          {b.translated}
-                        </div>
-                      ) : null,
-                    )}
+                          block={b}
+                          sampled={sampled}
+                          boxW={boxW}
+                          boxH={boxH}
+                          vertical={vertical}
+                          trackDomAttr={false}
+                        />
+                      );
+                    })}
                 </div>
               </div>
               <div className="space-y-2 overflow-y-auto md:col-span-2">

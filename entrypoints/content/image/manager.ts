@@ -177,7 +177,7 @@ export class ImageTranslationManager {
   private async rasterizeElementOnCanvas(
     img: HTMLImageElement,
     rawDataUrl?: string,
-  ): Promise<string> {
+  ): Promise<{ dataUrl: string; width: number; height: number }> {
     const sourceImg = await new Promise<HTMLImageElement>((resolve, reject) => {
       if (!rawDataUrl && img.complete && img.naturalWidth > 0) {
         resolve(img);
@@ -207,7 +207,11 @@ export class ImageTranslationManager {
     ctx.fillStyle = '#ffffff';
     ctx.fillRect(0, 0, w, h);
     ctx.drawImage(sourceImg, 0, 0, w, h);
-    return canvas.toDataURL('image/jpeg', 0.86);
+    return {
+      dataUrl: canvas.toDataURL('image/jpeg', 0.86),
+      width: w,
+      height: h,
+    };
   }
 
   async translateImageById(id: string, bypassCache = false): Promise<void> {
@@ -257,14 +261,16 @@ export class ImageTranslationManager {
       } satisfies RuntimeRequest)) as ImageTranslateResponse;
 
       if (response.ok && response.needsContentRasterize) {
-        const inlineDataUrl = await this.rasterizeElementOnCanvas(
+        const rasterized = await this.rasterizeElementOnCanvas(
           img,
           response.rawDataUrl,
         );
         response = (await chrome.runtime.sendMessage({
           type: 'TRANSLATE_IMAGE',
           imageUrl,
-          inlineDataUrl,
+          inlineDataUrl: rasterized.dataUrl,
+          width: rasterized.width,
+          height: rasterized.height,
           bypassCache,
         } satisfies RuntimeRequest)) as ImageTranslateResponse;
       }

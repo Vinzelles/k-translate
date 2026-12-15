@@ -95,14 +95,15 @@ async function runStreamingBatchAttempt(
   controller: AbortController,
   safePost: (payload: PortServerMessage) => void,
 ): Promise<number[]> {
-  const parser = new StreamingBatchParser(items.map((i) => i.index));
+  const expectedIndices = items.map((i) => i.index);
   const messages = buildBatchTranslationMessages(items, targetLang, promptOptions);
 
-  await withRetry(async () => {
+  const parser = await withRetry(async () => {
+    const attemptParser = new StreamingBatchParser(expectedIndices);
     await streamChatCompletion(profile, messages, {
       signal: controller.signal,
       onDelta: (delta) => {
-        const events = parser.push(delta);
+        const events = attemptParser.push(delta);
         for (const ev of events) {
           safePost({
             type: 'DELTA',
@@ -114,6 +115,7 @@ async function runStreamingBatchAttempt(
         }
       },
     });
+    return attemptParser;
   }, controller.signal);
 
   const finished = parser.finish();
@@ -377,8 +379,8 @@ async function handleImageTranslate(
     const profile: ModelProfile = getActiveImageProfile(settings);
 
     let processedDataUrl = req.inlineDataUrl || '';
-    let width = 0;
-    let height = 0;
+    let width = req.width ?? 0;
+    let height = req.height ?? 0;
 
     if (!processedDataUrl) {
       if (!req.imageUrl) {
@@ -422,9 +424,13 @@ async function handleImageTranslate(
     const messages = buildImageTranslationMessages(
       processedDataUrl,
       settings.targetLanguage,
+      { imageWidth: width, imageHeight: height },
     );
     const raw = await completeChat(profile, messages);
-    const result = parseImageTranslationResponse(raw, profile.model);
+    const result = parseImageTranslationResponse(raw, profile.model, {
+      imageWidth: width,
+      imageHeight: height,
+    });
     await setCachedImage(fingerprint, settings.targetLanguage, profile.model, result);
 
     return {

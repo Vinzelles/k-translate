@@ -10,6 +10,7 @@ import {
   createOrUpdateTranslationNode,
   removeAllTranslations,
   removeTranslationNode,
+  renderTranslation,
 } from '../entrypoints/content/dom/renderer';
 
 describe('DOM extractor', () => {
@@ -59,7 +60,7 @@ describe('DOM extractor', () => {
     expect(texts.some((t) => t.includes('这段已经是中文说明'))).toBe(false);
   });
 
-  it('skips Hugging Face style navbars and never leaks hidden dropdown menus', () => {
+  it('translates visible navbar links while never leaking hidden dropdown menus', () => {
     document.body.innerHTML = `
       <header>
         <nav>
@@ -85,9 +86,16 @@ describe('DOM extractor', () => {
 
     const items = extractTranslatableElements(document.body, 'zh-CN');
     const texts = items.map((i) => i.text);
-    expect(texts).toEqual([
+    const modelsItem = items.find((i) => i.text === 'Models');
+    expect(modelsItem?.element.tagName).toBe('A');
+    expect(texts).toContain('Models');
+    expect(texts).toContain('More');
+    expect(texts).toContain(
       'Hugging Face is way more fun with friends and colleagues!',
-    ]);
+    );
+    expect(texts).not.toContain('Website');
+    expect(texts).not.toContain('Tasks');
+    expect(texts).not.toContain('HuggingChat');
   });
 
   it('excludes hidden descendants from extractCleanText and extractTranslatableElements', () => {
@@ -120,7 +128,7 @@ describe('DOM extractor', () => {
     ).toBe(false);
   });
 
-  it('preserves article headers, avoids swallowing buttons, and unwraps single text links', () => {
+  it('preserves article headers, avoids swallowing buttons into headings, and unwraps single text links', () => {
     document.body.innerHTML = `
       <article>
         <header>
@@ -143,11 +151,113 @@ describe('DOM extractor', () => {
     expect(texts).toContain('Article Title Inside Header');
     expect(texts).toContain('How Transformers Work');
     expect(texts).toContain('Quantized Model Overview');
-    expect(texts.some((t) => t.includes('Copy'))).toBe(false);
-    expect(texts.some((t) => t.includes('Like 19'))).toBe(false);
+    expect(texts).toContain('Copy');
+    expect(
+      texts.some((t) => t.includes('Quantized Model Overview') && t.includes('Copy')),
+    ).toBe(false);
 
     const unwrappedItem = items.find((i) => i.text === 'How Transformers Work');
     expect(unwrappedItem?.element.tagName).toBe('A');
+    const copyItem = items.find((i) => i.text === 'Copy');
+    expect(copyItem?.element.tagName).toBe('BUTTON');
+  });
+
+  it('extracts OpenAI Docs style navbars, tabs, sidebars, pagination, labels, and text buttons while skipping shortcuts and closed dialogs', () => {
+    document.body.innerHTML = `
+      <header>
+        <nav>
+          <ul>
+            <li><a href="/home">Home</a></li>
+            <li><a href="/docs">Docs</a></li>
+          </ul>
+          <button type="button">Try ChatGPT <svg><path d="M0 0"/></svg></button>
+          <div><span>Ctrl K</span></div>
+        </nav>
+        <div role="tablist">
+          <a role="tab" href="/overview">Overview</a>
+          <a role="tab" href="/features">Features</a>
+        </div>
+      </header>
+      <aside>
+        <nav>
+          <div>Get started</div>
+          <a href="/quickstart">Quickstart</a>
+          <a href="/prompting">Prompting</a>
+        </nav>
+      </aside>
+      <main>
+        <label>Target Audience</label>
+        <nav>
+          <a href="/prev">Previous</a>
+          <a href="/next">Next</a>
+        </nav>
+        <button type="button">Ask AI</button>
+      </main>
+      <dialog>Closed modal text</dialog>
+      <dialog open>Open modal confirmation</dialog>
+    `;
+
+    const items = extractTranslatableElements(document.body, 'zh-CN');
+    const texts = items.map((i) => i.text);
+
+    expect(texts).toContain('Home');
+    expect(texts).toContain('Docs');
+    expect(texts).toContain('Try ChatGPT');
+    expect(texts).toContain('Overview');
+    expect(texts).toContain('Features');
+    expect(texts).toContain('Get started');
+    expect(texts).toContain('Quickstart');
+    expect(texts).toContain('Prompting');
+    expect(texts).toContain('Target Audience');
+    expect(texts).toContain('Previous');
+    expect(texts).toContain('Next');
+    expect(texts).toContain('Ask AI');
+    expect(texts).toContain('Open modal confirmation');
+
+    expect(texts).not.toContain('Ctrl K');
+    expect(texts).not.toContain('Closed modal text');
+  });
+
+  it('extracts media-only icon div buttons, 1-char prefix divs, and inline prose divs while keeping link lists separate', () => {
+    removeAllTranslations();
+    document.body.innerHTML = `
+      <main>
+        <button id="ask-btn" type="button"><div class="icon"><svg><circle/></svg></div> Ask AI</button>
+        <div id="guide-div">A <a href="/guide">complete guide</a>.</div>
+        <div id="prose-div"><span>Welcome to </span><strong>OpenAI</strong><span> docs</span></div>
+        <div id="link-list"><a href="/home">Home</a><a href="/docs">Docs</a></div>
+      </main>
+    `;
+
+    const items = extractTranslatableElements(document.body, 'zh-CN');
+    const askItem = items.find((i) => i.text === 'Ask AI');
+    expect(askItem?.element.id).toBe('ask-btn');
+    expect(askItem?.slots).toEqual([]);
+
+    const btn = document.getElementById('ask-btn')!;
+    const iconDiv = btn.querySelector('.icon')!;
+    applyDisplaySettings('translated-only', 'subtle');
+    renderTranslation(btn, {
+      mode: 'translated-only',
+      state: 'done',
+      text: '询问 AI',
+      slots: askItem!.slots,
+    });
+    expect(btn.querySelector('.icon')).toBe(iconDiv);
+    expect(btn.textContent?.trim()).toBe('询问 AI');
+    removeAllTranslations();
+
+    const guideItem = items.find((i) => i.text === 'A complete guide.');
+    expect(guideItem?.element.id).toBe('guide-div');
+    expect(guideItem?.serializedText).toBe('A <t0>complete guide</t0>.');
+
+    const proseItem = items.find((i) => i.text === 'Welcome to OpenAI docs');
+    expect(proseItem?.element.id).toBe('prose-div');
+    expect(proseItem?.serializedText).toBe('Welcome to <t0>OpenAI</t0> docs');
+
+    expect(items.some((i) => i.text === 'Home')).toBe(true);
+    expect(items.some((i) => i.text === 'Docs')).toBe(true);
+    expect(items.some((i) => i.text === 'HomeDocs')).toBe(false);
   });
 
   it('extractCleanText preserves inline elements and skips kt-trans', () => {

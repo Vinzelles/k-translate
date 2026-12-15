@@ -208,6 +208,153 @@ function clamp(val: number, min: number, max: number): number {
   return Math.min(max, Math.max(min, val));
 }
 
+function toFiniteNumber(val: unknown): number | null {
+  if (val === undefined || val === null || val === '') return null;
+  const n = Number(val);
+  return Number.isFinite(n) ? n : null;
+}
+
+function normalizeBoxEdges(
+  rawXmin: number,
+  rawYmin: number,
+  rawXmax: number,
+  rawYmax: number,
+  imageWidth = 0,
+  imageHeight = 0,
+): { bbox: [number, number, number, number]; bboxValid: boolean } {
+  const nums = [rawXmin, rawYmin, rawXmax, rawYmax];
+  const maxVal = Math.max(...nums);
+  const minVal = Math.min(...nums);
+
+  let x1 = rawXmin;
+  let y1 = rawYmin;
+  let x2 = rawXmax;
+  let y2 = rawYmax;
+
+  if (minVal >= 0 && maxVal <= 1 && maxVal > 0) {
+    x1 *= 1000;
+    y1 *= 1000;
+    x2 *= 1000;
+    y2 *= 1000;
+  } else if (maxVal > 1000 && imageWidth > 0 && imageHeight > 0) {
+    x1 = (x1 / imageWidth) * 1000;
+    x2 = (x2 / imageWidth) * 1000;
+    y1 = (y1 / imageHeight) * 1000;
+    y2 = (y2 / imageHeight) * 1000;
+  }
+
+  const cX1 = clamp(Math.round(x1), 0, 1000);
+  const cX2 = clamp(Math.round(x2), 0, 1000);
+  const cY1 = clamp(Math.round(y1), 0, 1000);
+  const cY2 = clamp(Math.round(y2), 0, 1000);
+
+  const ymin = Math.min(cY1, cY2);
+  const ymax = Math.max(cY1, cY2);
+  const xmin = Math.min(cX1, cX2);
+  const xmax = Math.max(cX1, cX2);
+
+  if (ymax - ymin >= 6 && xmax - xmin >= 6) {
+    return { bbox: [ymin, xmin, ymax, xmax], bboxValid: true };
+  }
+  return { bbox: [0, 0, 0, 0], bboxValid: false };
+}
+
+function extractNamedCoords(
+  obj: Record<string, unknown>,
+): [number, number, number, number] | null {
+  const xmin = toFiniteNumber(obj.xmin ?? obj.x1 ?? obj.left);
+  const ymin = toFiniteNumber(obj.ymin ?? obj.y1 ?? obj.top);
+  const xmax = toFiniteNumber(obj.xmax ?? obj.x2 ?? obj.right);
+  const ymax = toFiniteNumber(obj.ymax ?? obj.y2 ?? obj.bottom);
+
+  if (xmin !== null && ymin !== null && xmax !== null && ymax !== null) {
+    return [xmin, ymin, xmax, ymax];
+  }
+
+  const x = toFiniteNumber(obj.x);
+  const y = toFiniteNumber(obj.y);
+  const w = toFiniteNumber(obj.w ?? obj.width);
+  const h = toFiniteNumber(obj.h ?? obj.height);
+  if (x !== null && y !== null && w !== null && h !== null) {
+    return [x, y, x + w, y + h];
+  }
+
+  return null;
+}
+
+interface PendingArrayBlock {
+  blockIndex: number;
+  nums: [number, number, number, number];
+  key: 'bbox' | 'box_2d' | 'box';
+  orientation?: 'horizontal' | 'vertical';
+  original: string;
+  translated: string;
+}
+
+function detectArrayAxisOrder(
+  entries: PendingArrayBlock[],
+  imageWidth = 0,
+  imageHeight = 0,
+): 'yx' | 'xy' {
+  if (entries.length === 0) return 'yx';
+
+  let xyScore = 0;
+  let yxScore = 0;
+  const aspect =
+    imageWidth > 0 && imageHeight > 0 ? imageWidth / imageHeight : 1;
+
+  for (const item of entries) {
+    const [n0, n1, n2, n3] = item.nums;
+    const maxVal = Math.max(n0, n1, n2, n3);
+
+    if (item.key === 'box_2d') {
+      yxScore += 0.5;
+    }
+
+    if (maxVal > 1000 && imageWidth > 0 && imageHeight > 0) {
+      const evenMax = Math.max(n0, n2);
+      const oddMax = Math.max(n1, n3);
+      if (
+        evenMax > imageHeight * 1.05 &&
+        oddMax <= imageHeight * 1.05 &&
+        evenMax <= imageWidth * 1.05
+      ) {
+        xyScore += 10;
+      } else if (
+        oddMax > imageHeight * 1.05 &&
+        evenMax <= imageHeight * 1.05 &&
+        oddMax <= imageWidth * 1.05
+      ) {
+        yxScore += 10;
+      }
+    }
+
+    const wYX = Math.abs(n3 - n1) * aspect;
+    const hYX = Math.abs(n2 - n0);
+    const wXY = Math.abs(n2 - n0) * aspect;
+    const hXY = Math.abs(n3 - n1);
+
+    if (item.orientation === 'horizontal') {
+      if (wYX > hYX) yxScore += 2;
+      else if (hYX > wYX * 1.4) yxScore -= 2;
+
+      if (wXY > hXY) xyScore += 2;
+      else if (hXY > wXY * 1.4) xyScore -= 2;
+    } else if (item.orientation === 'vertical') {
+      if (hYX > wYX) yxScore += 2;
+      if (hXY > wXY) xyScore += 2;
+    } else if (Math.max(item.original.length, item.translated.length) >= 4) {
+      if (hYX > wYX * 1.6 && wXY > hXY * 1.3) {
+        xyScore += 1;
+      } else if (wYX > hYX * 1.3 && hXY > wXY * 1.6) {
+        yxScore += 1;
+      }
+    }
+  }
+
+  return xyScore > yxScore ? 'xy' : 'yx';
+}
+
 function computeIoU(
   a: [number, number, number, number],
   b: [number, number, number, number],
@@ -226,7 +373,10 @@ function computeIoU(
 export function parseImageTranslationResponse(
   rawText: string,
   model: string,
+  options?: { imageWidth?: number; imageHeight?: number },
 ): ImageTranslateResult {
+  const imageWidth = options?.imageWidth ?? 0;
+  const imageHeight = options?.imageHeight ?? 0;
   const stripped = stripMarkdownFences(rawText);
   const jsonCandidate = extractBalancedJson(stripped);
 
@@ -284,6 +434,7 @@ export function parseImageTranslationResponse(
       : [];
 
   const blocks: ImageTextBlock[] = [];
+  const pendingArrays: PendingArrayBlock[] = [];
 
   for (const entry of rawBlocks) {
     if (!entry || typeof entry !== 'object') continue;
@@ -292,33 +443,61 @@ export function parseImageTranslationResponse(
     const original = String(rec.original ?? rec.source ?? '').trim();
     if (!translated && !original) continue;
 
-    const rawBbox = Array.isArray(rec.bbox)
-      ? rec.bbox
-      : Array.isArray(rec.box_2d)
-        ? rec.box_2d
-        : null;
+    const orientation =
+      rec.orientation === 'horizontal' || rec.orientation === 'vertical'
+        ? rec.orientation
+        : undefined;
 
     let bbox: [number, number, number, number] = [0, 0, 0, 0];
     let bboxValid = false;
 
-    if (rawBbox && rawBbox.length === 4) {
-      const nums = rawBbox.map((n) => Number(n));
-      if (nums.every((n) => Number.isFinite(n))) {
-        const maxVal = Math.max(...nums);
-        const minVal = Math.min(...nums);
-        const scaled =
-          minVal >= 0 && maxVal <= 1 && maxVal > 0
-            ? nums.map((n) => Math.round(n * 1000))
-            : nums.map((n) => Math.round(n));
+    const directNamed = extractNamedCoords(rec);
+    const nestedObj =
+      !directNamed &&
+      [rec.bbox, rec.box, rec.rect].find(
+        (candidate) =>
+          candidate && typeof candidate === 'object' && !Array.isArray(candidate),
+      );
+    const namedCoords =
+      directNamed ??
+      (nestedObj
+        ? extractNamedCoords(nestedObj as Record<string, unknown>)
+        : null);
 
-        const ymin = clamp(scaled[0]!, 0, 1000);
-        const xmin = clamp(scaled[1]!, 0, 1000);
-        const ymax = clamp(scaled[2]!, 0, 1000);
-        const xmax = clamp(scaled[3]!, 0, 1000);
+    if (namedCoords) {
+      const normalized = normalizeBoxEdges(
+        namedCoords[0],
+        namedCoords[1],
+        namedCoords[2],
+        namedCoords[3],
+        imageWidth,
+        imageHeight,
+      );
+      bbox = normalized.bbox;
+      bboxValid = normalized.bboxValid;
+    } else {
+      const arrayCandidate: {
+        arr: unknown[];
+        key: 'bbox' | 'box_2d' | 'box';
+      } | null = Array.isArray(rec.bbox)
+        ? { arr: rec.bbox, key: 'bbox' }
+        : Array.isArray(rec.box_2d)
+          ? { arr: rec.box_2d, key: 'box_2d' }
+          : Array.isArray(rec.box)
+            ? { arr: rec.box, key: 'box' }
+            : null;
 
-        if (ymax - ymin >= 6 && xmax - xmin >= 6) {
-          bbox = [ymin, xmin, ymax, xmax];
-          bboxValid = true;
+      if (arrayCandidate && arrayCandidate.arr.length === 4) {
+        const nums = arrayCandidate.arr.map((n) => Number(n));
+        if (nums.every((n) => Number.isFinite(n))) {
+          pendingArrays.push({
+            blockIndex: blocks.length,
+            nums: [nums[0]!, nums[1]!, nums[2]!, nums[3]!],
+            key: arrayCandidate.key,
+            orientation,
+            original,
+            translated: translated || original,
+          });
         }
       }
     }
@@ -328,7 +507,24 @@ export function parseImageTranslationResponse(
       original,
       translated: translated || original,
       bboxValid,
+      ...(orientation ? { orientation } : {}),
     });
+  }
+
+  if (pendingArrays.length > 0) {
+    const axisOrder = detectArrayAxisOrder(pendingArrays, imageWidth, imageHeight);
+    for (const item of pendingArrays) {
+      const [n0, n1, n2, n3] = item.nums;
+      const normalized =
+        axisOrder === 'xy'
+          ? normalizeBoxEdges(n0, n1, n2, n3, imageWidth, imageHeight)
+          : normalizeBoxEdges(n1, n0, n3, n2, imageWidth, imageHeight);
+      const targetBlock = blocks[item.blockIndex];
+      if (targetBlock) {
+        targetBlock.bbox = normalized.bbox;
+        targetBlock.bboxValid = normalized.bboxValid;
+      }
+    }
   }
 
   if (blocks.length === 0) {

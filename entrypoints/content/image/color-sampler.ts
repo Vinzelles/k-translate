@@ -6,6 +6,96 @@ export interface SampledBoxStyle {
   backdropBlur: boolean;
 }
 
+export interface ContentRect {
+  top: number;
+  left: number;
+  width: number;
+  height: number;
+}
+
+function parsePositionOffset(
+  token: string | undefined,
+  containerSpan: number,
+  contentSpan: number,
+): number {
+  const diff = containerSpan - contentSpan;
+  const raw = (token ?? '50%').trim().toLowerCase();
+  if (raw === 'left' || raw === 'top') return 0;
+  if (raw === 'center') return diff * 0.5;
+  if (raw === 'right' || raw === 'bottom') return diff;
+  if (raw.endsWith('%')) {
+    const pct = Number.parseFloat(raw);
+    return Number.isFinite(pct) ? diff * (pct / 100) : diff * 0.5;
+  }
+  if (raw.endsWith('px')) {
+    const px = Number.parseFloat(raw);
+    return Number.isFinite(px) ? px : diff * 0.5;
+  }
+  const num = Number.parseFloat(raw);
+  return Number.isFinite(num) ? num : diff * 0.5;
+}
+
+export function computeImageContentRect(
+  rect: { width: number; height: number },
+  naturalWidth: number,
+  naturalHeight: number,
+  objectFit = 'fill',
+  objectPosition = '50% 50%',
+): ContentRect {
+  const cw = rect.width;
+  const ch = rect.height;
+  if (cw <= 0 || ch <= 0 || naturalWidth <= 0 || naturalHeight <= 0) {
+    return { top: 0, left: 0, width: Math.max(0, cw), height: Math.max(0, ch) };
+  }
+
+  const fit = objectFit.trim().toLowerCase() || 'fill';
+  if (fit === 'fill') {
+    return { top: 0, left: 0, width: cw, height: ch };
+  }
+
+  let scale = 1;
+  if (fit === 'contain') {
+    scale = Math.min(cw / naturalWidth, ch / naturalHeight);
+  } else if (fit === 'cover') {
+    scale = Math.max(cw / naturalWidth, ch / naturalHeight);
+  } else if (fit === 'scale-down') {
+    scale = Math.min(1, cw / naturalWidth, ch / naturalHeight);
+  } else if (fit === 'none') {
+    scale = 1;
+  } else {
+    return { top: 0, left: 0, width: cw, height: ch };
+  }
+
+  const contentW = naturalWidth * scale;
+  const contentH = naturalHeight * scale;
+  const parts = objectPosition.trim().split(/\s+/);
+  const posX = parts[0] ?? '50%';
+  const posY = parts[1] ?? posX;
+
+  return {
+    left: parsePositionOffset(posX, cw, contentW),
+    top: parsePositionOffset(posY, ch, contentH),
+    width: contentW,
+    height: contentH,
+  };
+}
+
+export function isVerticalTextBox(
+  block: ImageTextBlock,
+  boxW: number,
+  boxH: number,
+): boolean {
+  if (block.orientation === 'vertical') return true;
+  if (block.orientation === 'horizontal') return false;
+  return (
+    boxH > boxW * 1.65 &&
+    boxW < 76 &&
+    /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}]/u.test(
+      block.translated,
+    )
+  );
+}
+
 function loadImage(src: string): Promise<HTMLImageElement> {
   return new Promise((resolve, reject) => {
     const img = new Image();
@@ -40,7 +130,7 @@ export async function sampleBoxStyles(
   blocks: ImageTextBlock[],
 ): Promise<SampledBoxStyle[]> {
   const defaultStyle: SampledBoxStyle = {
-    backgroundColor: 'rgba(15, 23, 42, 0.86)',
+    backgroundColor: 'rgba(15, 23, 42, 0.94)',
     textColor: '#f8fafc',
     backdropBlur: true,
   };
@@ -104,9 +194,9 @@ export async function sampleBoxStyles(
       const lums = rs.map((r, i) => relativeLuminance(r, gs[i] ?? 0, bs[i] ?? 0));
       const dev = stdDev(lums, avgLum) * 255;
 
-      if (dev < 32) {
+      if (dev < 46) {
         return {
-          backgroundColor: `rgba(${mr}, ${mg}, ${mb}, 0.96)`,
+          backgroundColor: `rgb(${mr}, ${mg}, ${mb})`,
           textColor: avgLum > 0.54 ? '#0f172a' : '#f8fafc',
           backdropBlur: false,
         };
@@ -124,8 +214,10 @@ export function fitFontSize(
   boxWidthPx: number,
   boxHeightPx: number,
 ): number {
-  const usableW = Math.max(18, boxWidthPx - 6);
-  const usableH = Math.max(14, boxHeightPx - 4);
+  const padX = boxWidthPx < 44 ? 6 : 10;
+  const padY = boxHeightPx < 28 ? 4 : 8;
+  const usableW = Math.max(14, boxWidthPx - padX);
+  const usableH = Math.max(12, boxHeightPx - padY);
   const chars = Array.from(text.trim());
   if (chars.length === 0) return 12;
 
@@ -135,15 +227,20 @@ export function fitFontSize(
     0,
   );
 
-  for (let size = Math.min(26, Math.floor(usableH * 0.72)); size >= 9; size--) {
-    const charsPerLine = Math.max(1, usableW / size);
-    const lines = Math.ceil(weightedLen / charsPerLine);
+  const maxSize = Math.min(44, Math.max(7, Math.floor(usableH * 0.76)));
+  for (let size = maxSize; size >= 7; size--) {
+    const charsPerLine = Math.max(1, Math.floor(usableW / (size * 1.08)));
+    const effectivePerLine =
+      weightedLen > charsPerLine
+        ? Math.max(1, charsPerLine - (charsPerLine >= 3 ? 0.65 : 0.25))
+        : charsPerLine;
+    const lines = Math.ceil(weightedLen / effectivePerLine);
     const neededH = lines * size * 1.24;
-    if (neededH <= usableH) {
+    if (neededH <= usableH * 0.94) {
       return size;
     }
   }
-  return 9;
+  return 7;
 }
 
 export async function exportTranslatedImagePng(
@@ -166,7 +263,7 @@ export async function exportTranslatedImagePng(
   blocks.forEach((block, i) => {
     if (!block.bboxValid) return;
     const style = styles[i] ?? {
-      backgroundColor: 'rgba(15, 23, 42, 0.88)',
+      backgroundColor: 'rgba(15, 23, 42, 0.94)',
       textColor: '#f8fafc',
       backdropBlur: true,
     };
@@ -176,31 +273,76 @@ export async function exportTranslatedImagePng(
     const bw = Math.max(12, ((xmax - xmin) / 1000) * w);
     const bh = Math.max(12, ((ymax - ymin) / 1000) * h);
 
+    const bleedX = Math.max(0, x - 2);
+    const bleedY = Math.max(0, y - 2);
+    const bleedW = Math.min(w - bleedX, bw + 4);
+    const bleedH = Math.min(h - bleedY, bh + 4);
     ctx.fillStyle = style.backgroundColor;
     ctx.beginPath();
-    ctx.roundRect(x, y, bw, bh, Math.min(6, bh * 0.16));
+    ctx.roundRect(bleedX, bleedY, bleedW, bleedH, Math.min(6, Math.min(bw, bh) * 0.16));
     ctx.fill();
 
-    const fontSize = fitFontSize(block.translated, bw, bh);
+    const vertical = isVerticalTextBox(block, bw, bh);
+    let fontSize = vertical
+      ? fitFontSize(block.translated, bh, bw)
+      : fitFontSize(block.translated, bw, bh);
+
+    const fontStack =
+      'system-ui, -apple-system, "PingFang SC", "Microsoft YaHei", sans-serif';
     ctx.fillStyle = style.textColor;
-    ctx.font = `600 ${fontSize}px system-ui, -apple-system, "PingFang SC", "Microsoft YaHei", sans-serif`;
+    ctx.font = `600 ${fontSize}px ${fontStack}`;
     ctx.textBaseline = 'top';
 
-    const maxLineW = Math.max(10, bw - 8);
-    const lines: string[] = [];
-    let currentLine = '';
-    for (const ch of Array.from(block.translated)) {
-      const test = currentLine + ch;
-      if (ctx.measureText(test).width > maxLineW && currentLine.length > 0) {
-        lines.push(currentLine);
-        currentLine = ch;
-      } else {
-        currentLine = test;
+    if (vertical) {
+      const colStep = fontSize * 1.18;
+      const charStep = fontSize * 1.08;
+      const maxCharsPerCol = Math.max(1, Math.floor((bh - 4) / charStep));
+      const chars = Array.from(block.translated.trim());
+      const cols: string[][] = [];
+      for (let idx = 0; idx < chars.length; idx += maxCharsPerCol) {
+        cols.push(chars.slice(idx, idx + maxCharsPerCol));
       }
+      const totalColsW = cols.length * colStep;
+      let cx = x + bw - Math.max(2, (bw - totalColsW) / 2) - fontSize;
+      for (const col of cols) {
+        if (cx < x) break;
+        const colH = col.length * charStep;
+        let cy = y + Math.max(2, (bh - colH) / 2);
+        for (const ch of col) {
+          if (cy + fontSize > y + bh) break;
+          ctx.fillText(ch, cx, cy);
+          cy += charStep;
+        }
+        cx -= colStep;
+      }
+      return;
     }
-    if (currentLine) lines.push(currentLine);
 
-    const lineHeight = fontSize * 1.24;
+    const maxLineW = Math.max(10, bw - 8);
+    const wrapHorizontalLines = (size: number): string[] => {
+      ctx.font = `600 ${size}px ${fontStack}`;
+      const wrapped: string[] = [];
+      let currentLine = '';
+      for (const ch of Array.from(block.translated)) {
+        const test = currentLine + ch;
+        if (ctx.measureText(test).width > maxLineW && currentLine.length > 0) {
+          wrapped.push(currentLine);
+          currentLine = ch;
+        } else {
+          currentLine = test;
+        }
+      }
+      if (currentLine) wrapped.push(currentLine);
+      return wrapped;
+    };
+
+    let lines = wrapHorizontalLines(fontSize);
+    while (fontSize > 7 && lines.length * fontSize * 1.22 > bh - 6) {
+      fontSize -= 1;
+      lines = wrapHorizontalLines(fontSize);
+    }
+
+    const lineHeight = fontSize * 1.22;
     const totalTextH = lines.length * lineHeight;
     let ty = y + Math.max(2, (bh - totalTextH) / 2);
     for (const line of lines) {
